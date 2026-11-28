@@ -274,7 +274,7 @@ class TestNoPrematureFeatures:
         import os
 
         # Vérifier l'absence de fichiers FastAPI dans backend/app/
-        app_dir = os.path.join(os.path.dirname(__file__), '..', 'app')
+        app_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'app')
         for root, dirs, files in os.walk(app_dir):
             for f in files:
                 if f.endswith('.py'):

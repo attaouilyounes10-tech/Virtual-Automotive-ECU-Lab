@@ -1,10 +1,13 @@
 # CAN Bus Subscriber
 
 from __future__ import annotations
+import logging
 from typing import Optional, List, Callable, Set
 from datetime import datetime
 from .frame import CANFrame
 from .errors import CANSubscriberError
+
+logger = logging.getLogger(__name__)
 
 
 class CANSubscriber:
@@ -77,9 +80,12 @@ class CANSubscriber:
         if self.callback is not None:
             try:
                 self.callback(frame)
-            except Exception as e:
-                # Log error but don't crash the bus
-                pass
+            except Exception:
+                # Une erreur de callback ne bloque pas le bus, mais elle est
+                # journalisée pour rester diagnosticable.
+                logger.warning(
+                    "Callback of subscriber %s failed", self.subscriber_id, exc_info=True
+                )
 
     def _matches_dict_filter(self, frame: CANFrame) -> bool:
         """Simple dict-based filter matching."""

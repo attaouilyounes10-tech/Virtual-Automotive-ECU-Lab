@@ -13,7 +13,9 @@ Interfaces :
 """
 
 from __future__ import annotations
-from typing import Dict, Any, Optional
+import math
+import time
+from typing import Dict, Any
 from datetime import datetime
 from ..canbus.bus import CANBus
 from ..canbus.frame import CANFrame
@@ -29,10 +31,23 @@ class ADAS_Ecu:
     CAN_ID_COLLISION_WARNING = 0x101   # 257
     CAN_ID_BRAKE_COMMAND = 0x201       # 257 -> 0x201 pour AEB
 
-    # Seuils de risque ADAS
-    OBSTACLE_DISTANCE_WARNING_M = 50.0   # Distance seuil warning (m)
-    OBSTACLE_DISTANCE_EMERGENCY_M = 20.0 # Distance seuil freinage d'urgence (m)
-    RELATIVE_SPEED_CLOSING_THRESHOLD = -5.0  # Vitesse relative seuil (m/s)
+    # Seuils de risque ADAS, exprimés en temps avant collision (TTC).
+    # FCW vers 4 s puis AEB vers 1,5 s : la distance et la vitesse relative
+    # déterminent ensemble le déclenchement, comme sur un vrai véhicule.
+    # Seuils alignés sur la config vision (D_danger, D_safe, TTC_aeb, TTC_warn).
+    FCW_TTC_S = 2.5
+    AEB_TTC_S = 1.2
+    # Repli sur la distance quand aucune vitesse d'approche n'est connue.
+    OBSTACLE_DISTANCE_WARNING_M = 40.0
+    OBSTACLE_DISTANCE_EMERGENCY_M = 15.0
+    RELATIVE_SPEED_CLOSING_THRESHOLD = -5.0
+    COLLISION_DISTANCE_M = 0.0
+    # Distance initiale par défaut quand un obstacle est activé sans distance.
+    OBSTACLE_INITIAL_DISTANCE_M = 100.0
+    DEFAULT_CLOSING_SPEED_MPS = -20.0
+    # Commandes de freinage : force d'urgence ≈ 9 m/s² sur 1500 kg.
+    AEB_BRAKE_FORCE_N = 14_000
+    BRAKE_COMMAND_INTERVAL_S = 0.1
 
     def __init__(self, ecus_id: str, can_bus: CANBus) -> None:
         """
@@ -59,6 +74,11 @@ class ADAS_Ecu:
         self.fcw_active = False
         self.aeb_active = False
         self.adas_mode = 1  # 1=Active, 0=Disabled
+        self.collision_occurred = False
+        self._last_brake_command_ts = 0.0
+        self._brake_was_active = False
+        # TTC fourni par la perception vidéo (prioritaire sur le calcul local).
+        self._vision_ttc_s: float | None = None
 
         # Enregistre cet ECU comme abonné au bus CAN
         self.subscriber = CANSubscriber(
@@ -111,8 +131,13 @@ class ADAS_Ecu:
             relative_speed_mps: Vitesse relative en m/s (négatif = approche)
         """
         self.obstacle_detected = obstacle_detected
-        self.obstacle_distance_m = obstacle_distance_m
+        self.obstacle_distance_m = max(0.0, obstacle_distance_m)
         self.relative_speed_mps = relative_speed_mps
+
+        # Une nouvelle configuration avec de la distance efface un éventuel
+        # état de collision précédent.
+        if not obstacle_detected or self.obstacle_distance_m > self.COLLISION_DISTANCE_M:
+            self.collision_occurred = False
 
         # Recalcul du niveau de risque
         self._calculate_collision_risk()
@@ -122,7 +147,82 @@ class ADAS_Ecu:
         self.publish_collision_warning()
 
         # Vérification AEB (freinage d'urgence autonome)
-        self._check_aeb()
+        if self._update_aeb_state():
+            self._send_brake_command(emergency=True)
+
+    def apply_vision_state(
+        self,
+        obstacle_detected: bool,
+        obstacle_distance_m: float,
+        relative_speed_mps: float,
+        risk: int,
+        fcw: bool,
+        aeb: bool,
+        ttc_s: float | None = None,
+    ) -> None:
+        """Applique les métriques de la vidéo sans faire évoluer le scénario.
+
+        Le mode vision remplace la dynamique obstacle : la distance, le risque
+        et les drapeaux FCW/AEB viennent de la perception, pas du modèle.
+        """
+        self.obstacle_detected = bool(obstacle_detected)
+        self.obstacle_distance_m = max(0.0, min(1000.0, float(obstacle_distance_m)))
+        self.relative_speed_mps = max(-100.0, min(100.0, float(relative_speed_mps)))
+        self.collision_risk_level = max(0, min(3, int(risk)))
+        self.fcw_active = bool(fcw) or self.collision_risk_level >= 2
+        self.aeb_active = bool(aeb) or self.collision_risk_level >= 3
+        self.collision_occurred = (
+            self.obstacle_detected and self.obstacle_distance_m <= 0.0
+        )
+        self._vision_ttc_s = float(ttc_s) if ttc_s is not None else None
+
+        self.publish_adas_status()
+        if self.obstacle_detected:
+            self.publish_collision_warning()
+
+        if self.aeb_active:
+            self._send_brake_command(emergency=True)
+        elif self._brake_was_active:
+            self._send_brake_release()
+        self._brake_was_active = self.aeb_active
+
+    def clear_vision_state(self) -> None:
+        """Oublie le TTC vidéo au retour à la physique."""
+        self._vision_ttc_s = None
+
+    def step(self, delta_time: float) -> None:
+        """Avance le scénario d'obstacle d'un pas de temps et publie ses trames.
+
+        L'ECU ADAS est propriétaire de l'état obstacle : elle seule fait évoluer
+        la distance (d(t+dt) = d(t) + v_rel·dt), recalcule le risque selon le
+        TTC et publie ADAS_STATUS / COLLISION_WARNING / BRAKE_COMMAND.
+        `relative_speed_mps` est négatif quand l'obstacle se rapproche.
+        """
+        now = time.monotonic()
+
+        if self.obstacle_detected and not self.collision_occurred:
+            self.obstacle_distance_m = max(
+                0.0,
+                self.obstacle_distance_m + self.relative_speed_mps * delta_time,
+            )
+            if self.obstacle_distance_m <= self.COLLISION_DISTANCE_M:
+                self.collision_occurred = True
+
+            self._calculate_collision_risk()
+            self._update_aeb_state()
+
+        # Tant que l'AEB est actif, la commande de freinage est rafraîchie
+        # périodiquement pour que le VCU la maintienne (il la relâche sinon).
+        if self.aeb_active:
+            if (now - self._last_brake_command_ts) >= self.BRAKE_COMMAND_INTERVAL_S:
+                self._send_brake_command(emergency=True)
+        elif self._brake_was_active:
+            self._send_brake_release()
+        self._brake_was_active = self.aeb_active
+
+        self.publish_adas_status()
+        if self.fcw_active:
+            self.publish_collision_warning()
 
     def _calculate_collision_risk(self) -> None:
         """Calcule le niveau de risque de collision basé sur distance et vitesse relative."""
@@ -133,34 +233,44 @@ class ADAS_Ecu:
             return
 
         distance = self.obstacle_distance_m
-        speed = self.relative_speed_mps
+        closing_speed = abs(min(0.0, self.relative_speed_mps))
+        distance_closing = self.relative_speed_mps < -0.5
 
-        # Logique de risque :
-        # - Niveau 0 : Aucun risque
-        # - Niveau 1 : Risque faible (distance > 50m)
-        # - Niveau 2 : Risque moyen (20m < distance <= 50m)
-        # - Niveau 3 : Risque élevé (distance <= 20m ou approche rapide)
+        # Temps avant collision : distance / vitesse d'approche. Infini quand
+        # l'obstacle ne se rapproche pas (TTC non défini).
+        ttc_s = (
+            distance / closing_speed
+            if distance_closing and closing_speed > 0.1
+            else math.inf
+        )
 
-        if distance <= self.OBSTACLE_DISTANCE_EMERGENCY_M:
+        if self.collision_occurred or distance <= self.COLLISION_DISTANCE_M:
+            self.collision_risk_level = 3
+        elif ttc_s <= self.AEB_TTC_S:
+            self.collision_risk_level = 3
+        elif ttc_s <= self.FCW_TTC_S:
+            self.collision_risk_level = 2
+        elif distance <= self.OBSTACLE_DISTANCE_EMERGENCY_M:
             self.collision_risk_level = 3
         elif distance <= self.OBSTACLE_DISTANCE_WARNING_M:
             self.collision_risk_level = 2
-        elif speed < self.RELATIVE_SPEED_CLOSING_THRESHOLD:
-            self.collision_risk_level = 1
         else:
             self.collision_risk_level = 1 if self.obstacle_detected else 0
 
         # Activation FCW si niveau >= 2
         self.fcw_active = self.collision_risk_level >= 2
 
-    def _check_aeb(self) -> None:
-        """Vérifie si le freinage d'urgence autonome (AEB) doit être activé."""
-        if self.collision_risk_level >= 3 and self.obstacle_detected:
-            self.aeb_active = True
-            # Envoi de commande de freinage d'urgence via BRAKE_COMMAND
-            self._send_brake_command(emergency=True)
-        else:
-            self.aeb_active = False
+    def _update_aeb_state(self) -> bool:
+        """Met à jour l'état AEB.
+
+        Returns:
+            True si l'AEB vient de s'activer (front montant) : une commande de
+            freinage est envoyée par activation, pas une par tick.
+        """
+        should_brake = self.collision_risk_level >= 3 and self.obstacle_detected
+        activated = should_brake and not self.aeb_active
+        self.aeb_active = should_brake
+        return activated
 
     def _send_brake_command(self, emergency: bool = False) -> None:
         """
@@ -170,7 +280,7 @@ class ADAS_Ecu:
             emergency: Si True, commande de freinage d'urgence
         """
         try:
-            brake_force = 6000 if emergency else 2000  # Newton
+            brake_force = self.AEB_BRAKE_FORCE_N if emergency else 4000  # Newton
             brake_duration = 250 if emergency else 200  # ms (max 255)
 
             signal_values = {
@@ -190,12 +300,30 @@ class ADAS_Ecu:
                 is_rtr=False,
             )
             self.can_bus.publish(frame)
-            print(
-                f"[ADAS_ECU_{self.ecus_id}] BRAKE_COMMAND envoyé: "
-                f"force={brake_force}N, emergency={emergency}"
-            )
+            self._last_brake_command_ts = time.monotonic()
         except Exception as e:
             print(f"[ADAS_ECU_{self.ecus_id}] Erreur envoi BRAKE_COMMAND: {e}")
+
+    def _send_brake_release(self) -> None:
+        """Publie une commande de relâchement (Brake_Request = 0)."""
+        try:
+            signal_values = {
+                "Brake_Request": 0,
+                "Brake_Force_N": 0,
+                "Brake_Duration_ms": 0,
+            }
+            encoded = self.dbc_loader.encode_message(
+                self.CAN_ID_BRAKE_COMMAND, signal_values
+            )
+            frame = CANFrame(
+                id=self.CAN_ID_BRAKE_COMMAND,
+                data=encoded,
+                dlc=len(encoded),
+                is_rtr=False,
+            )
+            self.can_bus.publish(frame)
+        except Exception as e:
+            print(f"[ADAS_ECU_{self.ecus_id}] Erreur relâchement BRAKE_COMMAND: {e}")
 
     def publish_adas_status(self) -> None:
         """Publie la trame ADAS_STATUS (0x100) sur le bus CAN."""
@@ -232,8 +360,11 @@ class ADAS_Ecu:
         try:
             warning_level = min(self.collision_risk_level, 3)
 
-            # Calcul TTC (Time To Collision) approximatif
-            if self.relative_speed_mps < 0 and self.obstacle_distance_m > 0:
+            # TTC : celui de la perception vidéo s'il est fourni, sinon
+            # calcul local à partir de la distance et de la vitesse relative.
+            if self._vision_ttc_s is not None:
+                ttc_s = max(0.0, min(self._vision_ttc_s, 40.95))
+            elif self.relative_speed_mps < 0 and self.obstacle_distance_m > 0:
                 ttc_s = self.obstacle_distance_m / abs(self.relative_speed_mps)
                 ttc_s = min(ttc_s, 40.95)
             else:
@@ -290,8 +421,40 @@ class ADAS_Ecu:
             "collision_risk_level": self.collision_risk_level,
             "fcw_active": self.fcw_active,
             "aeb_active": self.aeb_active,
+            "collision_occurred": self.collision_occurred,
             "adas_mode": self.adas_mode,
+            "priority": self._is_priority(),
+            "priority_reason": self._priority_reason(),
+            "priority_score": self._priority_score(),
+            "priority_metric": "collision_risk_level" if self.collision_risk_level > 0 else "nominal",
         }
+
+    def _is_priority(self) -> bool:
+        return bool(self.aeb_active or self.fcw_active or self.collision_risk_level >= 2)
+
+    def _priority_reason(self) -> str:
+        if self.aeb_active:
+            return "Freinage d'urgence (AEB) actif"
+        if self.collision_risk_level >= 3:
+            return "Risque de collision élevé"
+        if self.fcw_active:
+            return "Avertissement collision (FCW)"
+        if self.collision_risk_level >= 2:
+            return "Risque de collision moyen"
+        return "Nominal"
+
+    def _priority_score(self) -> int:
+        if self.aeb_active:
+            return 100
+        if self.collision_risk_level >= 3:
+            return 90
+        if self.fcw_active:
+            return 70
+        if self.collision_risk_level >= 2:
+            return 60
+        if self.collision_risk_level == 1:
+            return 30
+        return 0
 
     def enable(self) -> None:
         """Active l'ECU ADAS."""

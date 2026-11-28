@@ -10,25 +10,79 @@ Ce module gère la simulation globale du véhicule, y compris :
 """
 
 from __future__ import annotations
-import time
-import threading
-from typing import Dict, Any, Optional, List, Callable
-from datetime import datetime, timedelta
+
 import logging
-from typing import Optional
+import threading
+import time
+from typing import Any, Callable, Dict, Optional
 
 from backend.app.canbus.bus import CANBus
-from backend.app.canbus.frame import CANFrame
-from backend.app.canbus.subscriber import CANSubscriber
 from backend.app.canbus.dbc_loader import CANDbcLoader
-from backend.app.canbus.errors import CANError
 from backend.app.ecus.adas_ecu import ADAS_Ecu
 from backend.app.ecus.vcu import VCU_Ecu
 from backend.app.ecus.dashboard_ecu import Dashboard_Ecu
+from backend.app.ecus.diagnostic_ecu import Diagnostic_Ecu
 
 # Configuration de logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("simulation")
+
+# Horloge de simulation
+LOOP_SLEEP_S = 0.02          # cadence visée : 50 Hz
+MIN_DELTA_TIME = 0.001       # pas minimal (horloge trop fine)
+MAX_DELTA_TIME = 0.1         # pas maximal : absorbe les rafales sans saut physique
+SPEED_RAMP_KMH_PER_S = 5.0   # (hérité) rapprochement de la vitesse cible
+
+# Scénario obstacle : quand un obstacle est activé sans distance exploitable,
+# on le place à une distance initiale réaliste plutôt qu'à 0 m (collision
+# immédiate). La distance évolue ensuite avec la vitesse relative.
+
+# Champs pilotables par l'API de configuration. Ce sont des paramètres de
+# scénario : ils sont conservés d'un démarrage à l'autre.
+CONFIGURABLE_KEYS = (
+    'target_speed_kmh',
+    'throttle_position_pct',
+    'obstacle_detected',
+    'obstacle_distance_m',
+    'relative_speed_mps',
+)
+
+# Sous-ensemble appartenant à l'ECU ADAS : ces valeurs lui sont transmises
+# pour qu'elle recalcule le risque et publie ses trames.
+OBSTACLE_KEYS = (
+    'obstacle_detected',
+    'obstacle_distance_m',
+    'relative_speed_mps',
+)
+
+OBSTACLE_INITIAL_DISTANCE_M = 100.0
+DEFAULT_CLOSING_SPEED_MPS = -20.0
+
+DEFAULT_CONFIG = {
+    'target_speed_kmh': 0.0,
+    'throttle_position_pct': 0.0,
+    'obstacle_detected': False,
+    'obstacle_distance_m': 0.0,
+    'relative_speed_mps': 0.0,
+}
+
+# Champs d'état instantané : remis à zéro à chaque démarrage.
+DEFAULT_RUNTIME_STATE = {
+    'speed_kmh': 0.0,
+    'acceleration_mps2': 0.0,
+    'brake_pressure_bar': 0.0,
+    # Une seule semantique pour throttle_position_pct : le couple reellement
+    # applique (0 quand l'AEB coupe le moteur). La pedale conducteur est
+    # exposee separement dans driver_throttle_pct.
+    'throttle_position_pct': 0.0,
+    'effective_throttle_pct': 0.0,
+    'driver_throttle_pct': 0.0,
+    'collision_risk_level': 0,
+    'fcw_active': False,
+    'aeb_active': False,
+    'collision_occurred': False,
+}
+
 
 class SimulationEngine:
     """Moteur de simulation globale du véhicule."""
@@ -37,7 +91,8 @@ class SimulationEngine:
                  bus_name: str = "simulation_bus",
                  adas_id: str = "adas_001",
                  vcu_id: str = "vcu_001",
-                 dash_id: str = "dash_001"):
+                 dash_id: str = "dash_001",
+                 diag_id: str = "diag_001"):
         """
         Initialise le moteur de simulation.
 
@@ -51,6 +106,7 @@ class SimulationEngine:
         self.adas = ADAS_Ecu(adas_id, self.bus)
         self.vcu = VCU_Ecu(vcu_id, self.bus)
         self.dash = Dashboard_Ecu(dash_id, self.bus)
+        self.diag = Diagnostic_Ecu(diag_id, self.bus)
 
         # Chargement de la base de données CAN
         self.dbc_loader = CANDbcLoader()
@@ -61,35 +117,29 @@ class SimulationEngine:
         self.is_paused = False
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._start_time = None
-        self._elapsed_time = 0.0
-        self._current_time = 0.0
+        self._simulated_time = 0.0
 
-        # Données de simulation
-        self.vehicle_state = {
-            'speed_kmh': 0.0,
-            'target_speed_kmh': 0.0,
-            'acceleration_mps2': 0.0,
-            'throttle_position_pct': 0.0,
-            'brake_pressure_bar': 0.0,
-            'obstacle_detected': False,
-            'obstacle_distance_m': 0.0,
-            'relative_speed_mps': 0.0,
-            'collision_risk_level': 0,
-            'fcw_active': False,
-            'aeb_active': False
-        }
+        # Verrou protégeant vehicle_state : la boucle de simulation et les
+        # requêtes HTTP y accèdent depuis des threads différents. RLock car un
+        # tick peut rappeler configure()/les callbacks CAN dans le même thread.
+        self._state_lock = threading.RLock()
 
-        # Scénario de conduite
-        self.scenario = {
-            'initial_speed': 0.0,
-            'target_speed': 60.0,
-            'acceleration_rate': 0.5,  # m/s^2
-            'deceleration_rate': 2.0,  # m/s^2
-            'obstacle_distance': 100.0,  # mètres
-            'obstacle_speed': -10.0,   # m/s (approche)
-            'collision_threshold': 20.0  # mètres
-        }
+        # Configuration du scénario, conservée entre deux démarrages.
+        self.config: Dict[str, Any] = dict(DEFAULT_CONFIG)
+        # Dernier couple appliqué publié : sert à détecter une écriture directe
+        # de la consigne (tests, API) sans confondre le couple avec la pédale.
+        # 0.0 = état de repos initial, pour ne pas écraser la pédale mémorisée.
+        self._last_effective_throttle: float = 0.0
+
+        # Mode vision : la dynamique longitudinale et l'obstacle viennent de la
+        # vidéo, la boucle ne fait que republier l'état appliqué.
+        self.vision_mode = False
+        self._vision_frame: Optional[Dict[str, Any]] = None
+        self._pre_vision_config: Optional[Dict[str, Any]] = None
+
+        # Données de simulation (état instantané)
+        with self._state_lock:
+            self.vehicle_state: Dict[str, Any] = self._initial_vehicle_state()
 
         # Callback pour la simulation
         self.simulation_callback: Optional[Callable] = None
@@ -102,36 +152,30 @@ class SimulationEngine:
         self.is_running = True
         self.is_paused = False
         self._stop_event.clear()
-        self._start_time = time.time()
-        self._elapsed_time = 0.0
-        self._current_time = 0.0
+        self._simulated_time = 0.0
 
-        # Reset vehicle state on fresh start
-        self.vehicle_state = {
-            'speed_kmh': 0.0,
-            'target_speed_kmh': 0.0,
-            'acceleration_mps2': 0.0,
-            'throttle_position_pct': 0.0,
-            'brake_pressure_bar': 0.0,
-            'obstacle_detected': False,
-            'obstacle_distance_m': 0.0,
-            'relative_speed_mps': 0.0,
-            'collision_risk_level': 0,
-            'fcw_active': False,
-            'aeb_active': False
-        }
+        # Remise à zéro de l'état instantané, en conservant la configuration
+        # de scénario envoyée avant le démarrage.
+        with self._state_lock:
+            self.vehicle_state = self._initial_vehicle_state()
 
         logger.info("Simulation démarrée")
 
-        # Connecter les ECU au bus
-        self._connect_ecus()
+        # Repartir d'ECU vierges, puis leur transmettre la configuration de
+        # scénario (les ECU sont désormais la source de vérité de l'état).
+        with self._state_lock:
+            self.vcu.reset_state()
+            self.dash.reset_state()
+            self.diag.reset_state()
+            if not self.vision_mode:
+                self._last_effective_throttle = float(
+                    self.vehicle_state.get('throttle_position_pct', 0.0)
+                )
+                self._apply_scenario_to_ecus()
 
         # Lancer le thread de simulation
         self._thread = threading.Thread(target=self._simulation_loop, daemon=True)
         self._thread.start()
-
-        # Publier l'état initial (premier cycle)
-        self._publish_initial_state()
 
     def stop(self) -> None:
         """Arrête la simulation."""
@@ -161,283 +205,310 @@ class SimulationEngine:
             logger.info("Simulation reprise")
 
     def reset(self) -> None:
-        """Réinitialise la simulation à son état initial."""
+        """Réinitialise la simulation à son état initial.
+
+        L'état instantané est remis à zéro ; la configuration du scénario est
+        conservée et réappliquée par `start()`. Le mode vision est quitté pour
+        ne pas laisser la physique figée sur une vidéo arrêtée.
+        """
         self.stop()
+        self.enable_vision_mode(False)
         self.start()
-        self.vehicle_state = {
-            'speed_kmh': 0.0,
-            'target_speed_kmh': 0.0,
-            'acceleration_mps2': 0.0,
-            'throttle_position_pct': 0.0,
-            'brake_pressure_bar': 0.0,
-            'obstacle_detected': False,
-            'obstacle_distance_m': 0.0,
-            'relative_speed_mps': 0.0,
-            'collision_risk_level': 0,
-            'fcw_active': False,
-            'aeb_active': False
-        }
         logger.info("Simulation réinitialisée")
+
+    def _initial_vehicle_state(self) -> Dict[str, Any]:
+        """État de départ : zéros pour l'instantané, config pour les paramètres."""
+        state = dict(DEFAULT_RUNTIME_STATE)
+        state.update(self.config)
+        # Au repos, le couple appliqué est nul; la pédale demandée est exposée
+        # séparément pour ne pas mélanger les deux grandeurs.
+        state['driver_throttle_pct'] = self.config['throttle_position_pct']
+        state['throttle_position_pct'] = 0.0
+        state['effective_throttle_pct'] = 0.0
+        return state
+
+    def configure(self, **updates: Any) -> list[str]:
+        """Applique une configuration de scénario et la mémorise.
+
+        Les paramètres sont écrits sous verrou (donc jamais écrasés par un tick
+        à moitié calculé) et conservés dans `self.config` pour être réappliqués
+        au prochain `start()`.
+
+        Returns:
+            Liste lisible des paramètres effectivement mis à jour.
+        """
+        applied: list[str] = []
+        scenario_changed = False
+        with self._state_lock:
+            for key, value in updates.items():
+                if value is None or key not in CONFIGURABLE_KEYS:
+                    continue
+                self.config[key] = value
+                self.vehicle_state[key] = value
+                if key == 'throttle_position_pct':
+                    # La consigne conducteur est mémorisée à part du couple
+                    # appliqué exposé par la télémétrie.
+                    self.vehicle_state['driver_throttle_pct'] = value
+                applied.append(f"{key}={value}")
+                if key in OBSTACLE_KEYS:
+                    scenario_changed = True
+
+            # Un obstacle activé sans distance exploitable démarre à une
+            # distance réaliste (100 m) : sinon la collision est déjà effective.
+            if self.config['obstacle_detected']:
+                if self.config['obstacle_distance_m'] <= 0.0:
+                    self.config['obstacle_distance_m'] = OBSTACLE_INITIAL_DISTANCE_M
+                    self.vehicle_state['obstacle_distance_m'] = OBSTACLE_INITIAL_DISTANCE_M
+                    applied.append(
+                        f"obstacle_distance_m={OBSTACLE_INITIAL_DISTANCE_M}"
+                    )
+                    scenario_changed = True
+                # Sans vitesse d'approche fournie, l'obstacle se rapproche :
+                # sans cela le TTC resterait infini et aucun freinage n'aurait lieu.
+                if (
+                    updates.get('relative_speed_mps') is None
+                    and self.config['relative_speed_mps'] == 0.0
+                ):
+                    self.config['relative_speed_mps'] = DEFAULT_CLOSING_SPEED_MPS
+                    self.vehicle_state['relative_speed_mps'] = DEFAULT_CLOSING_SPEED_MPS
+                    applied.append(
+                        f"relative_speed_mps={DEFAULT_CLOSING_SPEED_MPS}"
+                    )
+                    scenario_changed = True
+
+            # Les paramètres obstacle appartiennent à l'ADAS : on lui transmet la
+            # configuration pour qu'elle agisse réellement sur la simulation.
+            if scenario_changed:
+                self._apply_scenario_to_ecus()
+        return applied
 
     def set_simulation_callback(self, callback: Callable) -> None:
         """Définit une fonction de rappel appelée à chaque cycle de simulation."""
         self.simulation_callback = callback
 
-    def _connect_ecus(self) -> None:
-        """Connecte les ECU au bus CAN et configure leurs callbacks."""
-        # ADAS ECU
-        self.adas.subscriber.set_callback(self._adas_callback)
+    def _apply_scenario_to_ecus(self) -> None:
+        """Pousse la configuration de scénario vers les ECU propriétaires.
 
-        # VCU ECU
-        self.vcu.subscriber.set_callback(self._vcu_callback)
-
-        # Dashboard ECU
-        self.dash.subscriber.set_callback(self._dash_callback)
-
-        logger.info("ECU connectées et callbacks configurés")
-
-    def _publish_initial_state(self) -> None:
-        """Publie l'état initial pour chaque ECU."""
-        logger.info("Publication de l'état initial")
-
-    def _adas_callback(self, frame: CANFrame) -> None:
-        """Callback for the ADAS subscriber.
-        No-op: vehicle_state is synced directly from self.adas.* in the simulation loop,
-        so we don't read back from the CAN frame to avoid stale-value feedback loops.
+        Les paramètres véhicule restent dans `vehicle_state` (modèle véhicule) ;
+        l'état obstacle appartient à l'ECU ADAS et lui est transmis par son API,
+        qui recalcule le risque et publie ses trames.
         """
-        pass
+        self.adas.update_obstacle_data(
+            obstacle_detected=self.config['obstacle_detected'],
+            obstacle_distance_m=self.config['obstacle_distance_m'],
+            relative_speed_mps=self.config['relative_speed_mps'],
+        )
 
-    def _vcu_callback(self, frame: CANFrame) -> None:
-        """Callback pour l'ECU VCU."""
-        try:
-            decoded = self.dbc_loader.decode_can_frame(frame.id, frame.data)
-            signals = decoded.get("signals", {})
+    def enable_vision_mode(self, enabled: bool) -> None:
+        """Active ou désactive le pilotage par la perception vidéo.
 
-            # Traitement des commandes de freinage
-            if frame.id == 0x201:  # BRAKE_COMMAND
-                self._process_brake_command(signals)
+        À l'activation, la configuration de scénario courante est mémorisée
+        pour être restaurée au retour à la physique.
+        """
+        with self._state_lock:
+            enabled = bool(enabled)
+            if enabled == self.vision_mode:
+                return
+            if enabled:
+                self._enter_vision_mode_locked()
+                return
 
-        except Exception as e:
-            logger.error(f"Erreur dans _vcu_callback: {e}")
+            self.vision_mode = False
+            self._vision_frame = None
+            self.adas.clear_vision_state()
+            if self._pre_vision_config is not None:
+                self.config.update(self._pre_vision_config)
+                self._pre_vision_config = None
+            self.vcu.reset_controller()
+            self.vcu.target_speed_kmh = self.config['target_speed_kmh']
+            self._apply_scenario_to_ecus()
+            self._last_effective_throttle = 0.0
+            self.vehicle_state['target_speed_kmh'] = self.config['target_speed_kmh']
+            self.vehicle_state['driver_throttle_pct'] = self.config['throttle_position_pct']
+            self.vehicle_state['throttle_position_pct'] = 0.0
+            self.vehicle_state['effective_throttle_pct'] = 0.0
+            self.vehicle_state['vision_mode'] = False
 
-    def _dash_callback(self, frame: CANFrame) -> None:
-        """Callback pour l'ECU Dashboard."""
-        try:
-            decoded = self.dbc_loader.decode_can_frame(frame.id, frame.data)
-            signals = decoded.get("signals", {})
+    def _enter_vision_mode_locked(self) -> None:
+        """Entre en mode vision en mémorisant la configuration physique."""
+        if self._pre_vision_config is None:
+            self._pre_vision_config = dict(self.config)
+        self.vision_mode = True
+        self.adas.collision_occurred = False
 
-            # Traitement des alertes
-            if frame.id == 0x300:  # DASHBOARD_ALERT
-                self._process_dashboard_alert(signals)
+    def apply_vision_frame(self, frame: Dict[str, Any]) -> Dict[str, Any]:
+        """Applique une image de la timeline vidéo au VCU et à l'ADAS.
 
-        except Exception as e:
-            logger.error(f"Erreur dans _dash_callback: {e}")
+        La vitesse et l'accélération viennent de la perception ; l'accélération
+        est dérivée entre deux images successives (la timeline est à 6 fps).
+        """
+        with self._state_lock:
+            self._enter_vision_mode_locked()
 
-    def _process_brake_command(self, signals: Dict[str, Any]) -> None:
-        """Traite une commande de freinage reçue."""
-        brake_request = signals.get("Brake_Request", 0)
-        brake_force_n = signals.get("Brake_Force_N", 0)
-        brake_duration_ms = signals.get("Brake_Duration_ms", 0)
-        emergency_brake = signals.get("Emergency_Brake", 0)
+            t = max(0.0, float(frame.get('t', 0.0)))
+            speed = max(0.0, min(300.0, float(frame.get('speed_kmh', 0.0))))
+            previous = self._vision_frame
+            acceleration = 0.0
+            if previous is not None and t > float(previous['t']):
+                acceleration = (speed - float(previous['speed_kmh'])) / (
+                    t - float(previous['t'])
+                )
+            acceleration = max(-20.0, min(20.0, acceleration))
 
-        if brake_request == 1:
-            # Application du freinage
-            deceleration = min(brake_force_n / 1000.0 * 0.01, self.scenario['deceleration_rate'])
-            self.vehicle_state['acceleration_mps2'] = -deceleration
-            self.vehicle_state['brake_pressure_bar'] = min(self.vehicle_state['brake_pressure_bar'] + 5.0, 40.95)
-
-            # Réduction de la vitesse
-            decel_kmh = deceleration * 3.6
-            self.vehicle_state['speed_kmh'] = max(0.0, self.vehicle_state['speed_kmh'] - decel_kmh)
-
-            logger.info(f"[VCU] Freinage appliqué: {brake_force_n}N, {brake_duration_ms}ms")
-
-    def _process_dashboard_alert(self, signals: Dict[str, Any]) -> None:
-        """Traite une alerte du Dashboard ECU — lecture seule, pas de surcharge de l'état ADAS."""
-        alert_type = signals.get("Alert_Type", 0)
-        alert_level = signals.get("Alert_Level", 0)
-        # Dashboard alerts are informational; vehicle_state collision risk is
-        # authoritative from ADAS ECU (synced in _update_obstacle_scenario).
-        logger.debug(f"Dashboard alert type={alert_type} level={alert_level}")
-
-    def _publish_adas_status(self) -> None:
-        """Publie la trame ADAS_STATUS sur le bus CAN depuis l'état de l'ECU ADAS."""
-        try:
-            # Read authoritative values from the ADAS ECU, not vehicle_state
-            rel_speed = max(-20.48, min(20.47, self.adas.relative_speed_mps))
-            signal_values = {
-                "ADAS_Active": 1 if self.adas.is_active and self.adas.adas_mode else 0,
-                "ADAS_Mode": self.adas.adas_mode,
-                "Vehicle_Detected": 1 if self.adas.obstacle_detected else 0,
-                "Obstacle_Distance_m": min(655.35, max(0.0, self.adas.obstacle_distance_m)),
-                "Relative_Speed_mps": rel_speed,
-                "Collision_Risk_Level": int(self.adas.collision_risk_level),
-                "FCW_Active": 1 if self.adas.fcw_active else 0,
-                "AEB_Active": 1 if self.adas.aeb_active else 0,
-                "Reserved": 0,
+            distance = frame.get('lead_distance_m')
+            ttc = frame.get('ttc_s')
+            payload: Dict[str, Any] = {
+                't': t,
+                'speed_kmh': round(speed, 1),
+                'acceleration_mps2': round(acceleration, 2),
+                'lead_distance_m': float(distance) if distance is not None else None,
+                'relative_speed_mps': float(frame.get('relative_speed_mps', 0.0)),
+                'ttc_s': float(ttc) if ttc is not None else None,
+                'risk': max(0, min(3, int(frame.get('risk', 0)))),
+                'fcw': bool(frame.get('fcw')),
+                'aeb': bool(frame.get('aeb')),
             }
+            self._vision_frame = payload
+            self._apply_vision_to_ecus()
+            self._sync_vehicle_state_from_ecus()
+            self.vehicle_state['target_speed_kmh'] = self.vcu.target_speed_kmh
+            self.vehicle_state['vision_mode'] = True
+            self.vehicle_state['vision_t'] = payload['t']
+            return payload
 
-            encoded = self.dbc_loader.encode_message(0x100, signal_values)
-            frame = CANFrame(
-                id=0x100,
-                data=encoded,
-                dlc=len(encoded),
-                is_rtr=False,
-            )
-            self.bus.publish(frame)
-
-        except Exception as e:
-            logger.error(f"Erreur publication ADAS_STATUS: {e}")
+    def _apply_vision_to_ecus(self) -> None:
+        """Pousse l'image vidéo courante aux ECU propriétaires."""
+        frame = self._vision_frame
+        if frame is None:
+            return
+        distance = frame['lead_distance_m']
+        self.adas.apply_vision_state(
+            obstacle_detected=distance is not None,
+            obstacle_distance_m=distance if distance is not None else 0.0,
+            relative_speed_mps=frame['relative_speed_mps'],
+            risk=frame['risk'],
+            fcw=frame['fcw'],
+            aeb=frame['aeb'],
+            ttc_s=frame['ttc_s'],
+        )
+        self.vcu.apply_vision_state(
+            speed_kmh=frame['speed_kmh'],
+            acceleration_mps2=frame['acceleration_mps2'],
+            aeb_active=frame['aeb'],
+        )
+        self._last_effective_throttle = self.vcu.effective_throttle_pct
 
     def _update_simulation_state(self, delta_time: float) -> None:
-        """Met à jour l'état de simulation."""
-        # Gestion du freinage naturel
-        if self.vehicle_state['throttle_position_pct'] == 0:
-            self.vehicle_state['acceleration_mps2'] = -0.5  # Freinage naturel
-        else:
-            self.vehicle_state['acceleration_mps2'] = self.vehicle_state['throttle_position_pct'] * 0.05
+        """Fait avancer la dynamique véhicule dans le VCU.
 
-        # Mise à jour de la vitesse
-        self.vehicle_state['speed_kmh'] += self.vehicle_state['acceleration_mps2'] * 3.6 * delta_time
-        self.vehicle_state['speed_kmh'] = max(0.0, self.vehicle_state['speed_kmh'])
+        Le moteur ne calcule plus la vitesse : il transmet les entrées
+        conducteur au VCU, qui régule et intègre (source de vérité unique).
+        En mode vision, la vitesse vient de la vidéo et la physique est figée.
+        """
+        if self.vision_mode:
+            self._apply_vision_to_ecus()
+            return
 
-        # Mise à jour de la vitesse cible
-        if self.vehicle_state['speed_kmh'] < self.vehicle_state['target_speed_kmh']:
-            self.vehicle_state['speed_kmh'] += 0.5  # Accélération progressive
-        elif self.vehicle_state['speed_kmh'] > self.vehicle_state['target_speed_kmh']:
-            self.vehicle_state['speed_kmh'] = max(0.0, self.vehicle_state['speed_kmh'] - 0.5)
+        # `throttle_position_pct` exposé est le couple appliqué. Une valeur qui
+        # diffère du dernier couple publié est une nouvelle consigne (API ou
+        # écriture directe) : on l'adopte comme pédale conducteur.
+        reported = float(self.vehicle_state.get('throttle_position_pct', 0.0))
+        if (
+            self._last_effective_throttle is None
+            or abs(reported - self._last_effective_throttle) > 1e-6
+        ):
+            self.config['throttle_position_pct'] = reported
 
-    def _update_obstacle_scenario(self, delta_time: float) -> None:
-        """Met à jour le scénario d'obstacle en synchronisant depuis l'ADAS ECU."""
-        # Primary source of truth for ADAS-computed values is the ADAS ECU itself
+        driver_throttle = float(self.config['throttle_position_pct'])
+        self.vehicle_state['driver_throttle_pct'] = driver_throttle
+
+        self.vcu.set_driver_inputs(
+            target_speed_kmh=self.vehicle_state['target_speed_kmh'],
+            throttle_position_pct=driver_throttle,
+        )
+        self.vcu.step(delta_time)
+        self._last_effective_throttle = self.vcu.effective_throttle_pct
+
+    def _simulation_loop(self) -> None:
+        """Boucle principale de simulation.
+
+        Le pas de temps est mesuré sur l'horloge monotone, donc une seconde
+        réelle vaut une seconde simulée. Il est borné à MAX_DELTA_TIME pour
+        absorber les rafales (GC, charge CPU) sans faire sauter la physique.
+        """
+        last_tick = time.monotonic()
+
+        while not self._stop_event.is_set():
+            if self.is_paused:
+                # La pause ne consomme pas de temps simulé : on réaligne
+                # l'horloge à chaque réveil.
+                time.sleep(LOOP_SLEEP_S)
+                last_tick = time.monotonic()
+                continue
+
+            now = time.monotonic()
+            delta_time = min(max(now - last_tick, MIN_DELTA_TIME), MAX_DELTA_TIME)
+            last_tick = now
+
+            # Un tick complet (horloge, physique, publication) est atomique du
+            # point de vue des requêtes HTTP : une configuration appliquée entre
+            # deux ticks n'est jamais perdue, et un lecteur ne voit jamais un
+            # état à moitié calculé.
+            with self._state_lock:
+                # Temps simulé = somme des pas effectivement simulés
+                self._simulated_time += delta_time
+
+                # 1) L'ADAS avance le scénario obstacle et publie ses trames
+                #    (dont BRAKE_COMMAND pendant l'AEB). En mode vision, la
+                #    perception remplace le scénario : pas d'intégration.
+                if not self.vision_mode:
+                    self.adas.step(delta_time)
+                # 2) Le VCU applique les entrées conducteur et le freinage reçu
+                #    via le bus, intègre la dynamique puis publie VEHICLE_STATUS.
+                self._update_simulation_state(delta_time)
+                # 3) Le modèle exposé par l'API reflète l'état des ECU.
+                self._sync_vehicle_state_from_ecus()
+                # 4) Le Diagnostic_ECU supervise le bus et publie 0x700.
+                self.diag.step(delta_time)
+
+                # Publication des données (optionnel)
+                if self.simulation_callback:
+                    self.simulation_callback()
+
+            time.sleep(LOOP_SLEEP_S)  # cadence visée : 50 Hz
+
+    def _sync_vehicle_state_from_ecus(self) -> None:
+        """Recopie l'état des ECU dans le modèle exposé par l'API.
+
+        Sens unique ECU -> vehicle_state : le moteur ne modifie plus les champs
+        internes des ECU.
+        """
         self.vehicle_state['obstacle_detected'] = self.adas.obstacle_detected
         self.vehicle_state['obstacle_distance_m'] = self.adas.obstacle_distance_m
         self.vehicle_state['relative_speed_mps'] = self.adas.relative_speed_mps
         self.vehicle_state['collision_risk_level'] = self.adas.collision_risk_level
         self.vehicle_state['fcw_active'] = self.adas.fcw_active
         self.vehicle_state['aeb_active'] = self.adas.aeb_active
+        self.vehicle_state['collision_occurred'] = self.adas.collision_occurred
 
-        if not self.vehicle_state['obstacle_detected']:
-            return
-
-        # Advance obstacle distance based on relative speed
-        self.vehicle_state['obstacle_distance_m'] -= self.vehicle_state['relative_speed_mps'] * delta_time
-        self.vehicle_state['obstacle_distance_m'] = max(0.0, self.vehicle_state['obstacle_distance_m'])
-
-        # Keep ADAS ECU in sync with updated distance
-        self.adas.obstacle_distance_m = self.vehicle_state['obstacle_distance_m']
-
-    def _simulation_loop(self) -> None:
-        """Boucle principale de simulation."""
-        while not self._stop_event.is_set():
-            if self.is_paused:
-                time.sleep(0.1)
-                continue
-
-            # Calcul du temps écoulé
-            current_time = time.time()
-            if self._start_time is None:
-                self._start_time = current_time
-                self._current_time = 0.0
-            else:
-                self._current_time = current_time - self._start_time
-                self._elapsed_time = self._current_time
-
-            # Mise à jour de la simulation
-            delta_time = 0.1  # 100ms de pas de temps
-            self._update_simulation_state(delta_time)
-            self._update_obstacle_scenario(delta_time)
-
-            # Publication des messages CAN par les ECU
-            self._publish_ecu_messages()
-
-            # Publication des données (optionnel)
-            if self.simulation_callback:
-                self.simulation_callback()
-
-            time.sleep(0.02)  # 20ms pour éviter surcharge CPU
-
-    def _publish_ecu_messages(self) -> None:
-        """Publie les messages CAN par les ECU."""
-        try:
-            # ADAS publie ADAS_STATUS
-            self._publish_adas_status()
-
-            # VCU publie VEHICLE_STATUS
-            self._publish_vehicle_status()
-
-            # Dashboard publie DASHBOARD_ALERT si nécessaire
-            if self.vehicle_state['collision_risk_level'] > 0:
-                self._publish_dashboard_alert()
-
-        except Exception as e:
-            logger.error(f"Erreur publication messages ECU: {e}")
-
-    def _publish_vehicle_status(self) -> None:
-        """Publie la trame VEHICLE_STATUS (0x200) sur le bus CAN."""
-        try:
-            signal_values = {
-                "Vehicle_Speed_kmh": round(self.vehicle_state['speed_kmh'], 2),
-                "Target_Speed_kmh": round(self.vehicle_state['target_speed_kmh'], 2),
-                "Acceleration_mps2": round(self.vehicle_state['acceleration_mps2'], 2),
-                "Throttle_Position_Pct": round(self.vehicle_state['throttle_position_pct'], 1),
-                "Brake_Pressure_Bar": round(self.vehicle_state['brake_pressure_bar'], 2),
-            }
-
-            encoded = self.dbc_loader.encode_message(0x200, signal_values)
-            frame = CANFrame(
-                id=0x200,
-                data=encoded,
-                dlc=len(encoded),
-                is_rtr=False,
-            )
-            self.bus.publish(frame)
-
-        except Exception as e:
-            logger.error(f"Publication VEHICLE_STATUS: {e}")
-
-    def _publish_dashboard_alert(self) -> None:
-        """Publie une trame DASHBOARD_ALERT (0x300)."""
-        try:
-            signal_values = {
-                "Alert_Type": 1 if self.vehicle_state['collision_risk_level'] > 0 else 0,
-                "Alert_Level": self.vehicle_state['collision_risk_level'],
-                "Alert_Message_ID": 100,
-                "Alert_Value": int(self.vehicle_state['obstacle_distance_m'] * 100),
-                "Alert_Active": 1,
-                "Alert_Count": 1,
-                "Alert_Timestamp_s": int(time.time()) % 8388607,
-            }
-
-            encoded = self.dbc_loader.encode_message(0x300, signal_values)
-            frame = CANFrame(
-                id=0x300,
-                data=encoded,
-                dlc=len(encoded),
-                is_rtr=False,
-            )
-            self.bus.publish(frame)
-
-        except Exception as e:
-            logger.error(f"Publication DASHBOARD_ALERT: {e}")
+        # Le VCU est la source de vérité de la dynamique longitudinale.
+        self.vehicle_state['speed_kmh'] = self.vcu.vehicle_speed_kmh
+        self.vehicle_state['acceleration_mps2'] = self.vcu.acceleration_mps2
+        self.vehicle_state['brake_pressure_bar'] = self.vcu.brake_pressure_bar
+        # Sémantique unique : throttle_position_pct = couple appliqué.
+        self.vehicle_state['throttle_position_pct'] = self.vcu.effective_throttle_pct
+        self.vehicle_state['effective_throttle_pct'] = self.vcu.effective_throttle_pct
+        self.vehicle_state['driver_throttle_pct'] = self.config['throttle_position_pct']
+        self.vehicle_state['target_speed_kmh'] = self.vcu.target_speed_kmh
 
     def get_simulation_state(self) -> Dict[str, Any]:
-        """Retourne l'état actuel de la simulation."""
-        return {
-            'is_running': self.is_running,
-            'is_paused': self.is_paused,
-            'current_time': self._current_time,
-            'elapsed_time': self._elapsed_time,
-            'vehicle_state': self.vehicle_state.copy()
-        }
-
-# Exemple d'utilisation
-if __name__ == "__main__":
-    def callback():
-        state = SimulationEngine().get_simulation_state()
-        print(f"Temps: {state['current_time']:.1f}s | Vitesse: {state['vehicle_state']['speed_kmh']:.1f} km/h")
-
-# simulation = SimulationEngine()
-# simulation.start()
-# time.sleep(5)
-# simulation.stop()
+        """Retourne un instantané cohérent de l'état de la simulation."""
+        with self._state_lock:
+            return {
+                'is_running': self.is_running,
+                'is_paused': self.is_paused,
+                'vision_mode': self.vision_mode,
+                'current_time': self._simulated_time,
+                'elapsed_time': self._simulated_time,
+                'vehicle_state': self.vehicle_state.copy()
+            }

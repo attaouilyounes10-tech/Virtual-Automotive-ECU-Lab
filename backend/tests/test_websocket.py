@@ -18,7 +18,7 @@ def simulation_start():
     client.post("/api/simulation/stop")
 
 
-def test_websocket_live_multiple_clients():
+def test_websocket_live_multiple_clients(telemetry_contract):
     """Test multiple clients WebSocket simultanément."""
     client1 = TestClient(app)
     client2 = TestClient(app)
@@ -32,19 +32,10 @@ def test_websocket_live_multiple_clients():
                 data1 = json.loads(ws1.receive_text())
                 data2 = json.loads(ws2.receive_text())
 
-                # Vérifier la structure du message
+                # Vérifier la structure du message contre le contrat partagé
                 assert data1["type"] == "telemetry"
-                assert "timestamp" in data1
-                assert "data" in data1
-                data_fields = set(data1["data"].keys())
-                expected_fields = {
-                    "speed_kmh", "target_speed_kmh", "acceleration_mps2",
-                    "throttle_position_pct", "brake_pressure_bar",
-                    "obstacle_detected", "obstacle_distance_m",
-                    "relative_speed_mps", "collision_risk_level",
-                    "fcw_active", "aeb_active"
-                }
-                assert expected_fields.issubset(data_fields)
+                assert set(data1) == set(telemetry_contract["envelope_keys"])
+                assert set(telemetry_contract["data_keys"]).issubset(data1["data"])
 
                 # Vérifier que les deux clients ont des vitesses cohérentes (0-120 km/h)
                 speed1 = data1["data"]["speed_kmh"]
@@ -100,6 +91,22 @@ def test_websocket_live_message_frequency():
             assert 0.2 <= avg_interval <= 1.0, f"Intervalle moyen {avg_interval}s hors de la plage attendue"
     finally:
         client.post("/api/simulation/stop")
+
+
+def test_websocket_live_seq_increases_on_every_message():
+    """Chaque message porte un `seq` strictement croissant : un flux gelé se voit."""
+    client = TestClient(app)
+
+    try:
+        client.post("/api/simulation/start")
+
+        with client.websocket_connect("/api/ws/live") as ws:
+            sequences = [json.loads(ws.receive_text())["seq"] for _ in range(4)]
+    finally:
+        client.post("/api/simulation/stop")
+
+    assert all(isinstance(seq, int) for seq in sequences), sequences
+    assert all(after > before for before, after in zip(sequences, sequences[1:])), sequences
 
 
 def test_websocket_live_error_handling():

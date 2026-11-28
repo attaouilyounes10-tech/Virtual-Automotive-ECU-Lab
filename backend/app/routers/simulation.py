@@ -6,6 +6,7 @@ from typing import Optional, List
 
 from ..api.dependencies import get_simulation_engine
 from ..simulation.simulation import SimulationEngine
+from ..simulation.telemetry import TelemetryResponse, build_telemetry_data
 
 router = APIRouter()
 
@@ -27,6 +28,7 @@ class SimulationStatus(BaseModel):
     """Current simulation status model."""
     running: bool
     paused: bool
+    vision_mode: bool = False
     current_time: float
     elapsed_time: float
     vehicle_state: dict
@@ -39,6 +41,7 @@ class CANFrameResponse(BaseModel):
     dlc: int
     is_rtr: bool
     timestamp: float
+    decoded: Optional[dict] = None
 
 
 class CANFramesResponse(BaseModel):
@@ -54,21 +57,6 @@ class SimulationControlResponse(BaseModel):
     state: Optional[SimulationStatus] = None
 
 
-class TelemetryResponse(BaseModel):
-    """Telemetry data response."""
-    speed_kmh: float
-    target_speed_kmh: float
-    acceleration_mps2: float
-    throttle_position_pct: float
-    brake_pressure_bar: float
-    obstacle_detected: bool
-    obstacle_distance_m: float
-    relative_speed_mps: float
-    collision_risk_level: int
-    fcw_active: bool
-    aeb_active: bool
-
-
 # ============================================================================
 # HELPER FUNCTIONS
 # ============================================================================
@@ -79,6 +67,7 @@ def get_engine_state(engine: SimulationEngine) -> SimulationStatus:
     return SimulationStatus(
         running=state['is_running'],
         paused=state['is_paused'],
+        vision_mode=state.get('vision_mode', False),
         current_time=state['current_time'],
         elapsed_time=state['elapsed_time'],
         vehicle_state=state['vehicle_state']
@@ -114,21 +103,7 @@ async def get_telemetry(engine: SimulationEngine = Depends(get_simulation_engine
     Get current vehicle telemetry data.
     Returns key vehicle parameters including speed, acceleration, and ADAS status.
     """
-    state = engine.get_simulation_state()
-    vs = state['vehicle_state']
-    return TelemetryResponse(
-        speed_kmh=vs['speed_kmh'],
-        target_speed_kmh=vs['target_speed_kmh'],
-        acceleration_mps2=vs['acceleration_mps2'],
-        throttle_position_pct=vs['throttle_position_pct'],
-        brake_pressure_bar=vs['brake_pressure_bar'],
-        obstacle_detected=vs['obstacle_detected'],
-        obstacle_distance_m=vs['obstacle_distance_m'],
-        relative_speed_mps=vs['relative_speed_mps'],
-        collision_risk_level=vs['collision_risk_level'],
-        fcw_active=vs['fcw_active'],
-        aeb_active=vs['aeb_active']
-    )
+    return build_telemetry_data(engine)
 
 
 @router.get("/can/frames", response_model=CANFramesResponse, tags=["simulation"])
@@ -143,10 +118,75 @@ async def get_can_frames(
     # Get the last 'limit' frames
     frames = history[-limit:] if limit > 0 else history
 
+    responses = []
+    for f in frames:
+        resp = frame_to_response(f)
+        try:
+            decoded = engine.dbc_loader.decode_can_frame(f.id, f.data)
+            resp.decoded = decoded.get("signals", {})
+        except Exception:
+            resp.decoded = None
+        responses.append(resp)
+
     return CANFramesResponse(
-        frames=[frame_to_response(f) for f in frames],
+        frames=responses,
         total=len(history)
     )
+
+
+@router.get("/can/diagnostics", tags=["simulation"])
+async def get_can_diagnostics(
+    engine: SimulationEngine = Depends(get_simulation_engine)
+):
+    """Diagnostics de type CANalyzer : compteurs par message, débit, charge bus, erreurs."""
+    history = engine.bus.get_message_history()
+    now = history[-1].timestamp if history else 0.0
+    window = 1.0
+    recent = [f for f in history if now - f.timestamp <= window]
+
+    # Comptage par identifiant
+    per_id: dict = {}
+    for frame in history:
+        entry = per_id.setdefault(frame.id, {"id": frame.id, "count": 0, "last_timestamp": frame.timestamp})
+        entry["count"] += 1
+        entry["last_timestamp"] = frame.timestamp
+
+    # Enrichir avec les définitions DBC
+    dbc_messages = {m["frame_id"]: m for m in engine.dbc_loader.list_all_messages()}
+    per_message = []
+    for fid, entry in per_id.items():
+        meta = dbc_messages.get(fid, {})
+        recent_count = sum(1 for f in recent if f.id == fid)
+        per_message.append({
+            "id": fid,
+            "hex_id": f"0x{fid:03X}",
+            "name": meta.get("name", "hors DBC"),
+            "sender": meta.get("sender", "—"),
+            "count": entry["count"],
+            "rate_hz": recent_count,
+            "dlc": meta.get("dlc", 0),
+            "last_timestamp": entry["last_timestamp"],
+        })
+    per_message.sort(key=lambda m: m["id"])
+
+    # Comptage par émetteur
+    per_sender: dict = {}
+    for m in per_message:
+        per_sender[m["sender"]] = per_sender.get(m["sender"], 0) + m["count"]
+
+    # Charge de bus approximative (bitrate 500 kbps)
+    bits = sum(f.dlc * 8 + 47 for f in recent)  # 47 bits overhead par trame
+    bus_load_percent = round(min(100.0, bits / 5000.0), 2)  # 5000 bits/s window*... simplifié
+
+    return {
+        "total_frames": len(history),
+        "frames_last_second": len(recent),
+        "per_message": per_message,
+        "per_sender": per_sender,
+        "bus_load_percent": bus_load_percent,
+        "bus_error": str(engine.bus.get_bus_error()) if engine.bus.get_bus_error() else None,
+        "subscriber_count": len(engine.bus.get_subscribers()),
+    }
 
 
 @router.post("/simulation/start", response_model=SimulationControlResponse, tags=["simulation"])
@@ -266,28 +306,16 @@ async def configure_simulation(
     """
     Configure simulation parameters.
     """
-    updated = []
-    vs = engine.vehicle_state
-
-    if config.target_speed_kmh is not None:
-        vs['target_speed_kmh'] = config.target_speed_kmh
-        updated.append(f"target_speed_kmh={config.target_speed_kmh}")
-
-    if config.throttle_position_pct is not None:
-        vs['throttle_position_pct'] = config.throttle_position_pct
-        updated.append(f"throttle_position_pct={config.throttle_position_pct}")
-
-    if config.obstacle_detected is not None:
-        vs['obstacle_detected'] = config.obstacle_detected
-        updated.append(f"obstacle_detected={config.obstacle_detected}")
-
-    if config.obstacle_distance_m is not None:
-        vs['obstacle_distance_m'] = config.obstacle_distance_m
-        updated.append(f"obstacle_distance_m={config.obstacle_distance_m}")
-
-    if config.relative_speed_mps is not None:
-        vs['relative_speed_mps'] = config.relative_speed_mps
-        updated.append(f"relative_speed_mps={config.relative_speed_mps}")
+    # La configuration est appliquée et mémorisée par le moteur (sous son
+    # verrou), afin qu'elle survive à un /simulation/start et ne course pas la
+    # boucle de simulation.
+    updated = engine.configure(
+        target_speed_kmh=config.target_speed_kmh,
+        throttle_position_pct=config.throttle_position_pct,
+        obstacle_detected=config.obstacle_detected,
+        obstacle_distance_m=config.obstacle_distance_m,
+        relative_speed_mps=config.relative_speed_mps,
+    )
 
     message = f"Configuration updated: {', '.join(updated)}" if updated else "No configuration changes"
 

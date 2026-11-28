@@ -1,0 +1,17 @@
+{
+  "description": "Contrat du payload télémétrie partagé par /api/ws/live et /api/telemetry. Vérifié côté backend par backend/tests/test_telemetry_contract.py et côté frontend par frontend/src/types/__tests__/telemetryContract.test.ts. L'enveloppe WebSocket porte un compteur `seq` monotone : un flux qui ne l'incrémente plus est un flux gelé.",
+  "envelope_keys": ["type", "session_id", "seq", "timestamp", "data"],
+  "data_keys": [
+    "speed_kmh",
+    "target_speed_kmh",
+    "acceleration_mps2",
+    "throttle_position_pct",
+    "brake_pressure_bar",
+    "obstacle_detected",
+    "obstacle_distance_m",
+    "relative_speed_mps",
+    "collision_risk_level",
+    "fcw_active",
+    "aeb_active"
+  ]
+}

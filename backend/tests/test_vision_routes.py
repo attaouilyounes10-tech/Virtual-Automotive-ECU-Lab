@@ -1,0 +1,284 @@
+"""Tests ciblés des routes vision (source configurable, mode, synchronisation)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app.api.dependencies import get_simulation_engine
+from backend.app.main import app
+from backend.app.routers import vision
+
+
+def _frame(t: float, speed: float, distance: float | None, risk: int) -> dict:
+    return {
+        "t": t,
+        "detections": [],
+        "speed_kmh": speed,
+        "lead": None,
+        "lead_distance_m": distance,
+        "relative_speed_mps": -2.0,
+        "ttc_s": 5.0 if risk >= 2 else None,
+        "risk": risk,
+        "fcw": risk >= 2,
+        "aeb": risk >= 3,
+    }
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def reset_vision_state(monkeypatch):
+    """Isole l'état module (source, timeline, analyse) entre les tests."""
+    monkeypatch.setattr(vision, "_video_path", None)
+    monkeypatch.setattr(vision, "_cache_path", None)
+    monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_missing_source", None)
+    monkeypatch.setattr(vision, "_generation", 0)
+    monkeypatch.setattr(vision, "_state", {"status": "idle", "progress": 0, "error": None})
+
+
+@pytest.fixture
+def timeline() -> dict:
+    return {
+        "video": {
+            "filename": "clip.mp4",
+            "url": "/api/media/videos/clip.mp4",
+            "width": 960,
+            "height": 540,
+            "duration_s": 20.0,
+            "source_fps": 30.0,
+            "analysis_fps": 6.0,
+        },
+        "frames": [
+            _frame(10.0, 100.0, 40.0, 2),
+            _frame(10.5, 102.0, 38.0, 1),
+        ],
+    }
+
+
+def test_sync_applies_metrics_to_vcu_and_adas(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
+    monkeypatch.setattr(vision, "_timeline", timeline)
+    response = client.post("/api/vision/sync", json={"t": 10.1})
+    assert response.status_code == 200, response.text
+    assert response.json()["applied_t"] == 10.0
+
+    engine = get_simulation_engine()
+    assert engine.vision_mode is True
+    assert engine.vcu.vehicle_speed_kmh == 100.0
+    assert engine.adas.obstacle_detected is True
+    assert engine.adas.obstacle_distance_m == 40.0
+    assert engine.adas.fcw_active is True
+    assert engine.adas.aeb_active is False
+
+    ids = {frame.id for frame in engine.bus.get_message_history()}
+    assert 0x200 in ids  # VEHICLE_STATUS
+    assert 0x100 in ids  # ADAS_STATUS
+    assert 0x101 in ids  # COLLISION_WARNING
+
+    assert engine.vehicle_state["speed_kmh"] == 100.0
+    assert engine.vehicle_state["fcw_active"] is True
+
+
+def test_sync_returns_202_while_analysis_runs(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_load_cache", lambda: False)
+    monkeypatch.setattr(vision, "_ensure_source", lambda: None)
+    monkeypatch.setattr(vision, "_start", lambda: None)
+    monkeypatch.setattr(
+        vision, "_state", {"status": "running", "progress": 42, "error": None}
+    )
+    response = client.post("/api/vision/sync", json={"t": 3.0})
+    assert response.status_code == 202
+    assert response.json()["progress"] == 42
+
+
+def test_mode_toggle_restores_physics(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
+    monkeypatch.setattr(vision, "_timeline", timeline)
+    engine = get_simulation_engine()
+    engine.configure(target_speed_kmh=60.0, throttle_position_pct=20.0)
+
+    assert client.post("/api/vision/mode", json={"enabled": True}).json()["vision_mode"] is True
+    client.post("/api/vision/sync", json={"t": 10.0})
+    assert engine.vcu.vehicle_speed_kmh == 100.0
+
+    assert client.post("/api/vision/mode", json={"enabled": False}).json()["vision_mode"] is False
+    assert engine.vcu.target_speed_kmh == 60.0
+    assert engine.vehicle_state["vision_mode"] is False
+
+
+def test_config_lists_and_selects_source(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
+    monkeypatch.setattr(vision, "_video_path", None)
+    monkeypatch.setattr(vision, "_cache_path", None)
+    monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_start", lambda: None)
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    (tmp_path / "second.mp4").write_bytes(b"video2")
+
+    config = client.get("/api/vision/config")
+    assert config.status_code == 200
+    assert config.json()["video"]["filename"] in {"clip.mp4", "second.mp4"}
+    assert len(config.json()["videos"]) == 2
+    assert "ready" in config.json()["model"]
+
+    current = config.json()["video"]["filename"]
+    target = "clip.mp4" if current == "second.mp4" else "second.mp4"
+    selected = client.post("/api/vision/config", json={"video_filename": target})
+    assert selected.status_code == 200
+    assert selected.json()["video"]["filename"] == target
+    assert (tmp_path / "vision_source.json").is_file()
+    assert target in (tmp_path / "vision_source.json").read_text(encoding="utf-8")
+
+
+def test_nearest_frame_matches_min_and_prefers_earlier_on_tie() -> None:
+    frames = [{"t": 0.0}, {"t": 1.0}, {"t": 2.0}]
+
+    assert vision._nearest_frame(frames, 0.0) == frames[0]
+    assert vision._nearest_frame(frames, 1.4) == frames[1]
+    # Égalité 1,5 s : la trame antérieure, comme le faisait min().
+    assert vision._nearest_frame(frames, 1.5) == frames[1]
+    assert vision._nearest_frame(frames, 1.6) == frames[2]
+    assert vision._nearest_frame(frames, 99.0) == frames[2]
+    assert vision._nearest_frame([], 1.0) is None
+
+
+def test_timeline_must_be_sorted_and_numeric(
+    monkeypatch, tmp_path: Path, timeline: dict
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(vision, "_video_path", video)
+
+    assert vision._timeline_matches_source(timeline) is True
+
+    unsorted = {
+        **timeline,
+        "frames": [timeline["frames"][1], timeline["frames"][0]],
+    }
+    assert vision._timeline_matches_source(unsorted) is False
+
+    malformed = {**timeline, "frames": [{"t": "pas un nombre"}]}
+    assert vision._timeline_matches_source(malformed) is False
+
+
+def test_enabling_vision_mode_requires_a_ready_timeline(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_missing_source", None)
+    engine = get_simulation_engine()
+
+    response = client.post("/api/vision/mode", json={"enabled": True})
+
+    assert response.status_code == 409
+    assert engine.vision_mode is False
+    # La désactivation reste toujours autorisée (nettoyage).
+    assert client.post("/api/vision/mode", json={"enabled": False}).status_code == 200
+
+
+def test_deleted_active_source_clears_timeline_and_reports_unavailable(
+    client: TestClient, tmp_path: Path, monkeypatch, timeline: dict
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
+    monkeypatch.setattr(vision, "_timeline", timeline)
+
+    assert client.get("/api/vision/timeline").status_code == 200
+
+    video.unlink()
+
+    response = client.get("/api/vision/timeline")
+    assert response.status_code == 404
+    body = response.json()
+    assert body["status"] == "unavailable"
+    assert body["source_unavailable"] == {"filename": "clip.mp4"}
+    assert vision._timeline is None
+
+    config = client.get("/api/vision/config").json()
+    assert config["video"] is None
+    assert config["videos"] == []
+    assert config["source_unavailable"] == {"filename": "clip.mp4"}
+
+    sync = client.post("/api/vision/sync", json={"t": 1.0})
+    assert sync.status_code == 404
+    assert sync.json()["source_unavailable"] == {"filename": "clip.mp4"}
+
+
+def test_corrupted_source_config_is_ignored(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    (tmp_path / "vision_source.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
+    monkeypatch.setattr(vision, "_start", lambda: None)
+
+    response = client.get("/api/vision/config")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["video"] == {"filename": "clip.mp4"}
+    assert response.json()["source_unavailable"] is None
+
+
+def test_persisted_missing_source_is_reported_without_silent_fallback(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "other.mp4").write_bytes(b"video")
+    (tmp_path / "vision_source.json").write_text(
+        '{"video_filename": "gone.mp4"}', encoding="utf-8"
+    )
+    monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
+    monkeypatch.setattr(vision, "_start", lambda: None)
+
+    config = client.get("/api/vision/config").json()
+    assert config["video"] is None
+    assert config["source_unavailable"] == {"filename": "gone.mp4"}
+    assert [video["filename"] for video in config["videos"]] == ["other.mp4"]
+
+    timeline = client.get("/api/vision/timeline")
+    assert timeline.status_code == 404
+    assert timeline.json()["source_unavailable"] == {"filename": "gone.mp4"}
+
+    selected = client.post("/api/vision/config", json={"video_filename": "other.mp4"})
+    assert selected.status_code == 200
+    assert selected.json()["video"] == {"filename": "other.mp4"}
+    assert selected.json()["source_unavailable"] is None
+
+
+def test_config_rejects_unknown_or_traversal_source(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+
+    assert client.post(
+        "/api/vision/config", json={"video_filename": "missing.mp4"}
+    ).status_code == 404
+    assert client.post(
+        "/api/vision/config", json={"video_filename": "../secret.mp4"}
+    ).status_code == 404
+    assert client.post(
+        "/api/vision/config", json={"video_filename": "note.txt"}
+    ).status_code == 404

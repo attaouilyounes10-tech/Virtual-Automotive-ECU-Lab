@@ -12,7 +12,7 @@ Interfaces :
 """
 
 from __future__ import annotations
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, List
 from datetime import datetime
 from ..canbus.bus import CANBus
 from ..canbus.frame import CANFrame
@@ -32,6 +32,11 @@ class Dashboard_Ecu:
     # Seuils d'alerte
     ALERT_SPEED_LIMIT_KMH = 130.0     # Limite de vitesse (km/h)
     ALERT_COLLISION_RISK_LEVEL = 2    # Niveau de risque d'alerte
+
+    # Les autres ECU publient à chaque tick : on limite la cadence des trames
+    # d'alerte pour ne pas inonder le bus.
+    ALERT_PUBLISH_INTERVAL_S = 0.1
+    MAX_ALERT_HISTORY = 200
 
     def __init__(self, ecus_id: str, can_bus: CANBus) -> None:
         """
@@ -64,6 +69,7 @@ class Dashboard_Ecu:
         self.alert_history: List[Dict[str, Any]] = []
         self.current_alert_type = 0
         self.current_alert_level = 0
+        self._last_alert_publish_ts = 0.0
 
         # Enregistre cet ECU comme abonné au bus CAN
         self.subscriber = CANSubscriber(
@@ -173,8 +179,19 @@ class Dashboard_Ecu:
             "active": active,
         }
         self.alert_history.append(alert)
+        if len(self.alert_history) > self.MAX_ALERT_HISTORY:
+            self.alert_history = self.alert_history[-self.MAX_ALERT_HISTORY:]
+
+        # ADAS_STATUS et COLLISION_WARNING signalent le même niveau : on ne
+        # republie que si la gravité change, sinon on se contente de la cadence
+        # maximale définie par ALERT_PUBLISH_INTERVAL_S.
+        changed = alert_level != self.current_alert_level
         self.current_alert_type = alert_type
         self.current_alert_level = alert_level
+
+        if not changed and (alert["timestamp"] - self._last_alert_publish_ts) < self.ALERT_PUBLISH_INTERVAL_S:
+            return
+        self._last_alert_publish_ts = alert["timestamp"]
 
         # Publication de la trame DASHBOARD_ALERT (0x300)
         self.publish_dashboard_alert(
@@ -219,6 +236,21 @@ class Dashboard_Ecu:
 
         except Exception as e:
             print(f"[Dashboard_ECU_{self.ecus_id}] Erreur publication DASHBOARD_ALERT: {e}")
+
+    def reset_state(self) -> None:
+        """Remet l'état d'affichage à zéro (nouveau démarrage de simulation)."""
+        self.current_speed_kmh = 0.0
+        self.target_speed_kmh = 0.0
+        self.brake_pressure_bar = 0.0
+        self.collision_risk_level = 0
+        self.fcw_active = False
+        self.aeb_active = False
+        self.obstacle_detected = False
+        self.obstacle_distance_m = 0.0
+        self.alert_history.clear()
+        self.current_alert_type = 0
+        self.current_alert_level = 0
+        self._last_alert_publish_ts = 0.0
 
     def clear_alerts(self) -> None:
         """Efface toutes les alertes actives."""
@@ -269,4 +301,8 @@ class Dashboard_Ecu:
             "current_alert_type": self.current_alert_type,
             "current_alert_level": self.current_alert_level,
             "alert_count": len(self.alert_history),
+            "priority": False,
+            "priority_reason": "Monitoring (pas prioritaire)",
+            "priority_score": 0,
+            "priority_metric": "alert_level",
         }

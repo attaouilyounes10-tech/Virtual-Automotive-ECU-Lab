@@ -1,6 +1,7 @@
 # Software CAN Bus Core
 
 from __future__ import annotations
+import logging
 from typing import List, Optional, Callable, Set
 from datetime import datetime
 from threading import Lock
@@ -13,6 +14,8 @@ from .errors import (
     CANInvalidPayloadError,
     CANSubscriberError,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class CANBus:
@@ -67,7 +70,14 @@ class CANBus:
             try:
                 subscriber.receive(frame)
             except Exception:
-                pass
+                # Une erreur d'abonné ne bloque pas le bus, mais elle ne doit
+                # pas disparaître silencieusement.
+                logger.warning(
+                    "Subscriber %s failed on CAN frame 0x%X",
+                    getattr(subscriber, "subscriber_id", "?"),
+                    frame.id,
+                    exc_info=True,
+                )
 
         return True
 
