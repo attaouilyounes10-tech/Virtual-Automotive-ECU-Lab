@@ -1,4 +1,7 @@
 import axios from 'axios'
+import type { AllEcuStatusResponse, EcuPriorityResponse } from '../types/ecu'
+import type { DbcMessagesResponse } from '../types/dbc'
+import type { TelemetryResponse } from '../types/telemetry'
 
 const API_BASE = '/api'
 
@@ -12,15 +15,10 @@ export const apiService = {
   getHealth: () => apiClient.get('/health'),
   getHealthDetailed: () => apiClient.get('/health/detailed'),
   getStatus: () => apiClient.get('/status'),
-  getTelemetry: () => apiClient.get('/telemetry'),
+  getTelemetry: () => apiClient.get<TelemetryResponse>('/telemetry'),
   getCanFrames: (limit?: number) => apiClient.get('/can/frames', { params: { limit } }),
-  startSimulation: () => apiClient.post('/simulation/start'),
-  stopSimulation: () => apiClient.post('/simulation/stop'),
-  pauseSimulation: () => apiClient.post('/simulation/pause'),
-  resumeSimulation: () => apiClient.post('/simulation/resume'),
-  resetSimulation: () => apiClient.post('/simulation/reset'),
-  configSimulation: (payload: any) => apiClient.post('/simulation/config', payload),
-  getSimulationStatus: () => apiClient.get('/status'),
-  getEcuStatus: () => apiClient.get('/ecus/status'),
-  getDbcMessages: () => apiClient.get('/ecus/can/messages'),
+  getEcuStatus: () => apiClient.get<AllEcuStatusResponse>('/ecus/status'),
+  getEcuPriority: () => apiClient.get<EcuPriorityResponse>('/ecus/priority'),
+  getDbcMessages: () => apiClient.get<DbcMessagesResponse>('/ecus/can/messages'),
+  getCanDiagnostics: () => apiClient.get('/can/diagnostics'),
 }

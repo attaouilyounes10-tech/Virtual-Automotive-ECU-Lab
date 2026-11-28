@@ -1,51 +1,60 @@
-﻿import { motion } from "framer-motion"
-import { Card, CardContent, CardHeader, CardTitle } from "./card"
+import { motion } from 'framer-motion'
+import { Card, CardContent, CardHeader, CardTitle } from './card'
 
 export default function MetricCard({
   title,
   value,
   unit,
   icon: IconComponent,
-  status = "neutral",
+  status = 'neutral',
   trend,
 }: {
   title: string
   value: number | string
   unit: string
   icon: React.ElementType
-  status?: "neutral" | "warning" | "error" | "success"
+  status?: 'neutral' | 'warning' | 'error' | 'success'
   trend?: { value: number; isUp: boolean }
 }) {
   const statusColors = {
-    neutral: "border-gray-700 bg-gray-900/80",
-    warning: "border-yellow-600 bg-yellow-900/30",
-    error: "border-red-600 bg-red-900/30",
-    success: "border-green-600 bg-green-900/30",
+    neutral: 'border-border bg-card/70',
+    warning: 'border-amber-500/30 bg-amber-500/5',
+    error: 'border-red-500/30 bg-red-500/5',
+    success: 'border-emerald-500/30 bg-emerald-500/5',
+  }
+
+  const iconColors = {
+    neutral: 'text-muted-foreground',
+    warning: 'text-amber-400',
+    error: 'text-red-400',
+    success: 'text-emerald-400',
   }
 
   return (
     <motion.div
-      whileHover={{ y: -2 }}
+      whileHover={{ y: -3 }}
+      transition={{ duration: 0.2 }}
       className="h-full flex flex-col"
     >
-      <Card className={`h-full rounded-xl border ${statusColors[status]} shadow-sm`}>
-        <CardHeader className="pb-3 px-3">
-          <div className="flex items-start justify-between">
-            <CardTitle className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider line-clamp-1">
+      <Card
+        className={`h-full rounded-2xl border ${statusColors[status]} shadow-sm backdrop-blur-sm card-hover`}
+      >
+        <CardHeader className="pb-2 px-4 pt-4">
+          <div className="flex items-start justify-between gap-2">
+            <CardTitle className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider line-clamp-1">
               {title}
             </CardTitle>
-            <IconComponent
-              className="h-4 w-4 opacity-70"
-              style={{ color: status === "neutral" ? "#9CA3AF" : status === "warning" ? "#FBBF24" : status === "error" ? "#F87171" : "#4ADE80" }}
-            />
+            <IconComponent className={`h-4 w-4 ${iconColors[status]}`} aria-hidden="true" />
           </div>
         </CardHeader>
-        <CardContent className="px-3 pb-3 flex-1 flex flex-col justify-center space-y-2">
-          <div className="text-2xl font-bold tracking-tight leading-none text-gray-100">{typeof value === "number" ? value.toFixed(1) : value}</div>
-          <div className="text-xs font-medium text-gray-500">{unit}</div>
+        <CardContent className="px-4 pb-4 flex-1 flex flex-col justify-center space-y-1">
+          <div className="text-2xl font-bold tracking-tight leading-none text-foreground">
+            {typeof value === 'number' ? value.toFixed(1) : value}
+          </div>
+          <div className="text-xs font-medium text-muted-foreground">{unit || '\u00A0'}</div>
           {trend && (
-            <p className={`text-xs font-medium ${trend.isUp ? "text-green-400" : "text-red-400"}`}>
-              {trend.isUp ? "↑" : "↓"} {Math.abs(trend.value).toFixed(1)}%
+            <p className={`text-xs font-medium ${trend.isUp ? 'text-emerald-400' : 'text-red-400'}`}>
+              {trend.isUp ? '↑' : '↓'} {Math.abs(trend.value).toFixed(1)}%
             </p>
           )}
         </CardContent>

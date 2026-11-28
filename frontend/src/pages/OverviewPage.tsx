@@ -1,7 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { apiService } from '../services/apiService'
 import { useWebSocket } from '../hooks/useWebSocket'
+import type { TelemetryResponse } from '../types/telemetry'
+import type { WSMessage } from '../types/websocket'
 import MetricCard from '../components/ui/MetricCard'
+import DashcamPanel from '../components/ui/DashcamPanel'
+import CanArchitectureDiagram from '../components/ui/CanArchitectureDiagram'
 import {
   LineChart,
   Line,
@@ -12,7 +16,7 @@ import {
   ResponsiveContainer,
   ReferenceLine,
 } from 'recharts'
-import { Wind, Activity, AlertTriangle, Gauge, ShieldAlert, Zap } from 'lucide-react'
+import { Wind, Activity, AlertTriangle, Gauge, ShieldAlert, Zap, RefreshCw } from 'lucide-react'
 
 interface TelemetryPoint {
   t: number
@@ -24,26 +28,28 @@ interface TelemetryPoint {
 const MAX_HISTORY = 60 // 30 seconds at 2Hz
 
 export default function OverviewPage() {
-  const [telemetry, setTelemetry] = useState<any>(null)
-  const [simStatus, setSimStatus] = useState<any>(null)
+  const [telemetry, setTelemetry] = useState<TelemetryResponse | null>(null)
   const [history, setHistory] = useState<TelemetryPoint[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
   const tickRef = useRef(0)
 
   useEffect(() => {
     apiService
-      .getStatus()
-      .then((res) => setSimStatus(res.data))
-      .catch(console.error)
-    apiService
       .getTelemetry()
-      .then((res) => setTelemetry(res.data))
-      .catch(console.error)
+      .then((res) => {
+        setTelemetry(res.data)
+        setLoadError(null)
+      })
+      .catch((e: unknown) =>
+        setLoadError(e instanceof Error ? e.message : 'Télémétrie indisponible')
+      )
   }, [])
 
-  const handleMessage = useCallback((data: any) => {
+  const handleMessage = useCallback((data: WSMessage) => {
     const d = data?.data
     if (!d) return
     setTelemetry(d)
+    setLoadError(null)
     tickRef.current += 1
     setHistory((prev) => {
       const next = [
@@ -59,7 +65,7 @@ export default function OverviewPage() {
     })
   }, [])
 
-  const { isConnected } = useWebSocket(handleMessage)
+  const { isConnected, isStale, reconnect } = useWebSocket(handleMessage)
 
   const riskLabel = (level: number) => {
     if (level === 0) return { text: 'Aucun', color: 'text-green-400' }
@@ -74,40 +80,63 @@ export default function OverviewPage() {
     <div className="space-y-6">
       {/* Header */}
       <div className="flex justify-between items-start">
-        <div>
-          <h1 className="text-2xl font-bold text-white">Vue d'ensemble</h1>
-          <p className="text-sm text-gray-400 mt-1">Télémétrie en temps réel — bus CAN virtuel</p>
+        <div className="flex items-center gap-3">
+          <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-primary to-cyan-400 flex items-center justify-center shadow-md shadow-primary/25">
+            <Activity className="h-5 w-5 text-white" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-2xl font-bold text-white tracking-tight">Vue d'ensemble</h1>
+            <p className="text-sm text-muted-foreground mt-0.5">Perception vidéo et télémétrie du bus CAN virtuel</p>
+          </div>
         </div>
         <div className="flex items-center gap-2">
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
-              isConnected
+              isStale
+                ? 'bg-amber-900/20 border-amber-800 text-amber-400'
+                : isConnected
                 ? 'bg-green-900/20 border-green-800 text-green-400'
                 : 'bg-gray-800 border-gray-700 text-gray-500'
             }`}
           >
             <span
-              className={`h-1.5 w-1.5 rounded-full ${isConnected ? 'bg-green-400 animate-pulse' : 'bg-gray-500'}`}
+              className={`h-1.5 w-1.5 rounded-full ${
+                isStale ? 'bg-amber-400' : isConnected ? 'bg-green-400 animate-pulse' : 'bg-gray-500'
+              }`}
               aria-hidden="true"
             />
-            {isConnected ? 'En direct (2 Hz)' : 'Déconnecté'}
+            {isStale ? 'Flux gelé' : isConnected ? 'En direct (2 Hz)' : 'Déconnecté'}
           </span>
+          {isStale && (
+            <button
+              onClick={reconnect}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border bg-secondary border-border text-gray-300 hover:text-white hover:border-primary/40 transition-colors"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              Reconnecter
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Simulation status banner */}
-      {simStatus && !simStatus.running && (
-        <div className="flex items-center gap-3 px-4 py-3 bg-yellow-900/20 border border-yellow-800 rounded-lg">
-          <AlertTriangle className="h-4 w-4 text-yellow-400 flex-shrink-0" aria-hidden="true" />
-          <p className="text-sm text-yellow-300">
-            La simulation est arrêtée. Rendez-vous sur{' '}
-            <a href="/vehicle" className="underline font-medium hover:text-yellow-200">
-              Simulation Véhicule
-            </a>{' '}
-            pour la démarrer.
-          </p>
+      {loadError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 px-4 py-3 bg-red-900/20 border border-red-800 rounded-lg text-sm text-red-300"
+        >
+          <AlertTriangle className="h-4 w-4 mt-0.5 flex-shrink-0" aria-hidden="true" />
+          <div>
+            <p className="font-medium">Télémétrie indisponible</p>
+            <p className="text-xs text-red-400/80 mt-0.5">{loadError}</p>
+          </div>
         </div>
       )}
+
+      {/* Schéma : la vidéo dashcam est l'unique source de données. */}
+      <CanArchitectureDiagram />
+
+      {/* Dashcam vision */}
+      <DashcamPanel />
 
       {/* KPI grid */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">

@@ -1,0 +1,86 @@
+export type VisionBox = [number, number, number, number]
+
+export interface VisionDetection {
+  track_id: number
+  class: string
+  confidence: number
+  box: VisionBox
+}
+
+export interface VisionLead {
+  track_id: number
+  class: string
+  box: VisionBox
+  distance_m: number
+}
+
+export interface VisionFrame {
+  t: number
+  detections: VisionDetection[]
+  speed_kmh: number
+  lead: VisionLead | null
+  lead_distance_m: number | null
+  relative_speed_mps: number
+  ttc_s: number | null
+  risk: number
+  fcw: boolean
+  aeb: boolean
+}
+
+export interface VisionTimeline {
+  video: {
+    filename: string
+    url: string
+    width: number
+    height: number
+    duration_s: number
+    source_fps: number
+    analysis_fps: number
+  }
+  model: string
+  frames: VisionFrame[]
+  summary: {
+    frames: number
+    detections: number
+    max_speed_kmh: number
+    min_lead_distance_m: number | null
+    aeb_frames: number
+    duration_s: number
+  }
+}
+
+export type VisionAnalysisStatus =
+  | 'idle'
+  | 'running'
+  | 'downloading_model'
+  | 'ready'
+  | 'error'
+  | 'unavailable'
+
+export interface VisionSourceUnavailable {
+  filename: string
+}
+
+export interface VisionStatus {
+  status: VisionAnalysisStatus
+  progress: number
+  error: string | null
+  source_unavailable?: VisionSourceUnavailable | null
+}
+
+export interface VisionConfig {
+  video: { filename: string } | null
+  videos: { filename: string }[]
+  model: { ready: boolean }
+  source_unavailable?: VisionSourceUnavailable | null
+}
+
+export interface VisionSyncResult {
+  vision_mode: boolean
+  applied_t: number
+  speed_kmh: number
+  lead_distance_m: number | null
+  risk: number
+  fcw: boolean
+  aeb: boolean
+}

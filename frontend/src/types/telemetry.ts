@@ -1,3 +1,13 @@
+/**
+ * Payload télémétrie du backend, partagé par `/api/telemetry` et `/api/ws/live`.
+ *
+ * Les noms sont ceux du backend (snake_case) et sont figés dans
+ * `contracts/telemetry_payload.json` : le backend compare ses payloads réels à
+ * ce fichier (`backend/tests/test_telemetry_contract.py`, fixture
+ * `telemetry_contract`) et le frontend compare le même fichier à ce type
+ * (`types/__tests__/telemetryContract.test.ts`). Un renommage côté backend
+ * casse donc un test au lieu de casser silencieusement les pages.
+ */
 export interface TelemetryResponse {
   speed_kmh: number
   target_speed_kmh: number

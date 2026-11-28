@@ -2,22 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { apiService } from '../apiService'
 
 const mockGet = vi.fn()
-const mockPost = vi.fn()
 
 vi.mock('../apiService', () => ({
   apiService: {
     getHealth: () => mockGet('/health'),
     getTelemetry: () => mockGet('/telemetry'),
     getCanFrames: (limit?: number) => mockGet('/can/frames', { params: { limit } }),
-    startSimulation: () => mockPost('/simulation/start'),
-    stopSimulation: () => mockPost('/simulation/stop'),
-    pauseSimulation: () => mockPost('/simulation/pause'),
-    resumeSimulation: () => mockPost('/simulation/resume'),
-    resetSimulation: () => mockPost('/simulation/reset'),
-    configSimulation: (payload: any) => mockPost('/simulation/config', payload),
     getStatus: () => mockGet('/status'),
     getHealthDetailed: () => mockGet('/health/detailed'),
-    getSimulationStatus: () => mockGet('/status'),
   },
 }))
 
@@ -53,16 +45,6 @@ describe('apiService', () => {
     const result = await apiService.getCanFrames(10)
 
     expect(mockGet).toHaveBeenCalledWith('/can/frames', { params: { limit: 10 } })
-    expect(result).toEqual(mockResponse)
-  })
-
-  it('should call startSimulation with /simulation/start', async () => {
-    const mockResponse = { data: { success: true, message: 'started' } }
-    mockPost.mockResolvedValueOnce(mockResponse)
-
-    const result = await apiService.startSimulation()
-
-    expect(mockPost).toHaveBeenCalledWith('/simulation/start')
     expect(result).toEqual(mockResponse)
   })
 

@@ -23,7 +23,7 @@ const TESTS = [
   },
   {
     name: "GET /api/status",
-    description: "Verifie letat de la simulation",
+    description: "Verifie letat du moteur",
     fn: async () => {
       const res = await apiService.getStatus()
       const { running, paused, current_time } = res.data
@@ -57,32 +57,7 @@ const TESTS = [
     fn: async () => {
       const res = await apiService.getHealthDetailed()
       if (res.data.status !== "ok") throw new Error("Status degrade")
-      return `Simulation: ${res.data.simulation?.is_running ? "active" : "arrete"}`
-    },
-  },
-  {
-    name: "POST /api/simulation/start -> stop",
-    description: "Cycle demarrage / arret de la simulation",
-    fn: async () => {
-      const startRes = await apiService.startSimulation()
-      if (!startRes.data.success && !startRes.data.message.includes("already")) {
-        throw new Error(`Start echoue: ${startRes.data.message}`)
-      }
-      await new Promise((r) => setTimeout(r, 800))
-      const statusRes = await apiService.getStatus()
-      if (!statusRes.data.running) throw new Error("Simulation non active apres start")
-      const stopRes = await apiService.stopSimulation()
-      if (!stopRes.data.success) throw new Error(`Stop echoue: ${stopRes.data.message}`)
-      return "Start -> running -> Stop OK"
-    },
-  },
-  {
-    name: "POST /api/simulation/config",
-    description: "Configure la vitesse cible",
-    fn: async () => {
-      const res = await apiService.configSimulation({ target_speed_kmh: 90 })
-      if (!res.data.success) throw new Error(`Config echoue: ${res.data.message}`)
-      return `Config appliquee: ${res.data.message}`
+      return `Moteur: ${res.data.simulation?.is_running ? "actif" : "arrete"}`
     },
   },
 ]
@@ -161,7 +136,7 @@ export default function TestValidationPage() {
       <div>
         <h1 className="text-2xl font-bold text-white">Test & Validation</h1>
         <p className="text-sm text-gray-400 mt-1">
-          Verification des endpoints API et du cycle de vie de la simulation
+          Verification en lecture seule des endpoints API backend
         </p>
       </div>
 
@@ -251,8 +226,8 @@ export default function TestValidationPage() {
       <div className="bg-gray-900 border border-gray-800 rounded-lg p-4">
         <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Notes</h2>
         <ul className="text-xs text-gray-500 space-y-1 list-disc list-inside">
-          <li>Le test start/stop demarre puis arrete reellement la simulation.</li>
-          <li>Les tests ne modifient pas letat final (simulation arretee apres).</li>
+          <li>Les tests sont en lecture seule : ils ne demarrent ni n'arretent le moteur.</li>
+          <li>La video dashcam reste l'unique source de donnees de l'interface.</li>
           <li>Le backend doit etre demarre sur http://localhost:8000.</li>
           <li>Pour les tests unitaires Python, executer `pytest backend/tests/ -v`.</li>
         </ul>

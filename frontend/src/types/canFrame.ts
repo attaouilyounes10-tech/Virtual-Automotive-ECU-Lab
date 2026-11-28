@@ -4,6 +4,7 @@ export interface CANFrameResponse {
   dlc: number
   is_rtr: boolean
   timestamp: number
+  decoded?: Record<string, unknown> | null
 }
 
 export interface CANFramesResponse {
