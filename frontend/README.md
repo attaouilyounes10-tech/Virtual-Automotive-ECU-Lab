@@ -163,4 +163,4 @@ Toutes les données proviennent du backend FastAPI et du WebSocket `/api/ws/live
 
 ### Licence
 
-Propriétaire du laboratoire VAEC.
+MIT — voir le fichier [LICENSE](../LICENSE) à la racine du projet.

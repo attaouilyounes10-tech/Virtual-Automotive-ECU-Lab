@@ -209,7 +209,7 @@ The backend keeps its longitudinal dynamics model for the VCU. In the UI it is n
 
 ## 📝 License
 
-MIT — free to use, modify, and share.
+MIT — see [LICENSE](LICENSE). Free to use, modify, and share.
 
 ---
 
