@@ -13,3 +13,8 @@ test_results.txt
 media/
 models/
 video-test/
+
+# Environment files (never commit secrets)
+.env
+.env.*
+!.env.example
