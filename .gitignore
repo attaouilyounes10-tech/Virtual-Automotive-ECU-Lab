@@ -3,4 +3,13 @@ node_modules/
 frontend/dist/
 frontend/.vite/
 *.log
+*.err
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
 test_results.txt
+media/
+models/
+video-test/
