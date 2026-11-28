@@ -1,5 +1,7 @@
 # 🚗 Virtual Automotive ECU Lab (VAEC)
 
+[![CI](https://github.com/attaouilyounes10-tech/Virtual-Automotive-ECU-Lab/actions/workflows/ci.yml/badge.svg)](https://github.com/attaouilyounes10-tech/Virtual-Automotive-ECU-Lab/actions/workflows/ci.yml)
+
 A full-stack automotive lab that turns an imported **dashcam video** into live CAN bus activity — no physical hardware required.
 
 The dashcam video is the single data source: YOLOv8 perception estimates speed, lead distance and collision risk, then drives the virtual **CAN (Controller Area Network)** bus, the embedded ECUs (ADAS, VCU, Dashboard) and the actuators. A React dashboard shows the perception, the CAN frames and the live telemetry. The vehicle dynamics model remains in the backend for the VCU, but it is no longer exposed as a data source in the UI.
