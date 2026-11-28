@@ -1,52 +1,57 @@
 # 🚗 Virtual Automotive ECU Lab (VAEC)
 
-A full-stack simulation platform that models a real-world **CAN (Controller Area Network) bus** entirely in software — no physical hardware required.
+A full-stack automotive lab that turns an imported **dashcam video** into live CAN bus activity — no physical hardware required.
 
-Built to demonstrate the interaction between embedded automotive ECUs (ADAS, VCU, Dashboard) in a virtual environment, with a modern React dashboard for live telemetry monitoring.
+The dashcam video is the single data source: YOLOv8 perception estimates speed, lead distance and collision risk, then drives the virtual **CAN (Controller Area Network)** bus, the embedded ECUs (ADAS, VCU, Dashboard) and the actuators. A React dashboard shows the perception, the CAN frames and the live telemetry. The vehicle dynamics model remains in the backend for the VCU, but it is no longer exposed as a data source in the UI.
 
 ---
 
 ## ✨ Features
 
+- **Dashcam video as the single data source** — import a sequence; YOLOv8 perception computes speed, lead distance, TTC and collision risk
 - **Virtual CAN Bus** — software pub/sub bus with 1000-frame history, thread-safe, DBC-encoded
-- **Three simulated ECUs**
-  - **ADAS_ECU** — obstacle detection, FCW (Forward Collision Warning), AEB (Autonomous Emergency Braking)
-  - **VCU** — vehicle speed/acceleration/braking physics
+- **Four simulated ECUs**
+  - **ADAS_ECU** — FCW (Forward Collision Warning) and AEB (Autonomous Emergency Braking) driven by the perceived risk
+  - **VCU** — vehicle speed/acceleration/braking dynamics (kept as a backend model)
   - **Dashboard_ECU** — alert aggregation and display
+  - **Diagnostic_ECU** — bus supervision and `SYSTEM_DIAGNOSTICS` (0x700)
 - **DBC support** — signal encoding/decoding via `cantools` and `vael_can.dbc`
 - **Real-time WebSocket streaming** — 2 Hz telemetry broadcast to all connected clients
-- **FastAPI REST API** — full simulation lifecycle control + telemetry endpoints
-- **React dashboard** — live charts, CAN frame analyzer, ECU monitoring, diagnostics
+- **FastAPI REST API** — media/vision, telemetry, CAN frames and ECU endpoints (the simulation API remains available backend-side)
+- **React dashboard** — architecture schema, dashcam panel, live charts, CAN frame analyzer, ECU monitoring, diagnostics and read-only API validation
 
 ---
 
 ## 🏗️ Architecture
 
 ```
-┌─────────────────────────────────────────────────┐
-│                  React Frontend                  │
-│  Overview · Vehicle Sim · ECU Monitor            │
-│  CAN Analyzer · Diagnostics · Test Validation    │
-└─────────────┬──────────────┬───────────────────┘
-              │ REST /api/*  │ WS /api/ws/live
-┌─────────────▼──────────────▼───────────────────┐
-│                FastAPI Backend                   │
-│  /api/health  /api/status  /api/telemetry        │
-│  /api/simulation/*  /api/can/frames              │
-│  /api/ecus/status   /api/ecus/can/messages       │
-└─────────────────────────┬───────────────────────┘
-                          │
-┌─────────────────────────▼───────────────────────┐
-│             SimulationEngine (thread)            │
-│   vehicle_state · obstacle scenario · 50Hz loop  │
-└──────┬──────────────┬──────────────┬────────────┘
-       │              │              │
-   ADAS_ECU        VCU_Ecu     Dashboard_Ecu
-       └──────────────┴──────────────┘
-                      │
-              CANBus (pub/sub)
-                      │
-              vael_can.dbc (cantools)
+┌────────────────────────────────────────────────────────┐
+│                     React Frontend                     │
+│   Overview · ECU Monitor · CAN Analyzer                │
+│   Diagnostics · Test & Validation                      │
+└────────────┬──────────────────────────────┬────────────┘
+             │ REST /api/*                  │ WS /api/ws/live
+┌────────────▼──────────────────────────────▼────────────┐
+│                    FastAPI Backend                     │
+│  /api/media/*   /api/vision/*   /api/telemetry         │
+│  /api/can/*     /api/ecus/*     /api/health            │
+└────────────┬───────────────────────────────────────────┘
+             │
+┌────────────▼───────────────────────────────────────────┐
+│          Vidéo dashcam importée (source unique)        │
+│   Perception YOLOv8 · vitesse · distance · TTC         │
+└────────────┬───────────────────────────────────────────┘
+             │ perceived signals
+┌────────────▼───────────────────────────────────────────┐
+│  SimulationEngine · ADAS_ECU · VCU (dynamique)         │
+│  Dashboard_ECU                                         │
+└────────────┬───────────────────────────────────────────┘
+             │
+       CANBus (pub/sub)
+             │
+       vael_can.dbc (cantools)
+             │
+       Actionneur (frein · moteur)
 ```
 
 ---
@@ -61,6 +66,8 @@ Built to demonstrate the interaction between embedded automotive ECUs (ADAS, VCU
 | 0x201 | BRAKE_COMMAND | ADAS→VCU | Brake_Request, Brake_Force_N |
 | 0x300 | DASHBOARD_ALERT | Dashboard_ECU | Alert_Type, Alert_Level |
 | 0x700 | SYSTEM_DIAGNOSTICS | Diagnostic_ECU | ECU_ID, Error_Code |
+
+`BRAKE_COMMAND` is declared with `VCU` as sender in `vael_can.dbc`, but it is actually published by `ADAS_ECU` during AEB and consumed by the VCU.
 
 ---
 
@@ -122,8 +129,9 @@ Virtual-Automotive-ECU-Lab/
 │   ├── app/
 │   │   ├── canbus/          # CAN bus core (CANBus, CANFrame, DBC loader, filters)
 │   │   ├── ecus/            # ECU models (ADAS, VCU, Dashboard)
-│   │   ├── simulation/      # SimulationEngine orchestrator
-│   │   ├── routers/         # FastAPI routes (health, simulation, websocket, ecu)
+│   │   ├── simulation/      # SimulationEngine orchestrator (VCU dynamics kept backend-side)
+│   │   ├── vision/          # Dashcam perception (YOLOv8, risk thresholds)
+│   │   ├── routers/         # FastAPI routes (health, simulation, websocket, ecu, media, vision)
 │   │   ├── api/             # Dependency injection (singleton engine)
 │   │   ├── websocket_manager.py
 │   │   └── main.py
@@ -132,10 +140,10 @@ Virtual-Automotive-ECU-Lab/
 │   └── tests/               # pytest test suite
 ├── frontend/
 │   └── src/
-│       ├── pages/           # 6 pages (Overview, Vehicle, ECU, CAN, Diagnostics, Tests)
-│       ├── components/ui/   # MetricCard, Sidebar, TopBar
+│       ├── pages/           # Overview, Vehicle telemetry (direct URL), ECU, CAN, Diagnostics, Tests
+│       ├── components/ui/   # DashcamPanel, CanArchitectureDiagram, MetricCard, Sidebar, TopBar
 │       ├── hooks/           # useWebSocket
-│       └── services/        # apiService, websocketService
+│       └── services/        # apiService, mediaService, visionService, telemetrySocket, websocketService
 ├── scripts/                 # PowerShell startup scripts
 ├── requirements.txt
 ├── pytest.ini
@@ -149,9 +157,20 @@ Virtual-Automotive-ECU-Lab/
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/health` | Health check |
-| GET | `/api/status` | Simulation status |
+| GET | `/api/health/detailed` | Detailed health check |
+| GET | `/api/status` | Engine and vision status |
 | GET | `/api/telemetry` | Current vehicle telemetry |
 | GET | `/api/can/frames?limit=100` | Recent CAN frames |
+| GET | `/api/can/diagnostics` | Per-message counters, rate and bus load |
+| POST | `/api/media/upload` | Import a dashcam video |
+| GET | `/api/media/videos` | List available videos |
+| GET | `/api/media/videos/{filename}` | Stream a video (HTTP Range) |
+| GET | `/api/vision/config` | Active video and model state |
+| POST | `/api/vision/config` | Select the active video |
+| GET | `/api/vision/timeline` | Analysis timeline (202 while running) |
+| POST | `/api/vision/sync` | Apply the frame at time `t` to the VCU/ADAS |
+| POST | `/api/vision/mode` | Enable/disable perception-driven driving |
+| POST | `/api/vision/analyze` | Force a new analysis of the active video |
 | POST | `/api/simulation/start` | Start simulation |
 | POST | `/api/simulation/stop` | Stop simulation |
 | POST | `/api/simulation/pause` | Pause simulation |
@@ -159,22 +178,28 @@ Virtual-Automotive-ECU-Lab/
 | POST | `/api/simulation/reset` | Reset simulation |
 | POST | `/api/simulation/config` | Update parameters |
 | GET | `/api/ecus/status` | Per-ECU status |
+| GET | `/api/ecus/priority` | ECU priority view |
 | GET | `/api/ecus/can/messages` | DBC message definitions |
 | WS | `/api/ws/live` | Real-time telemetry stream (2 Hz) |
+
+The `/api/simulation/*` endpoints stay available for backend tests, but the
+frontend does not call them: dashcam media, vision, telemetry and CAN endpoints
+are the only ones used by the UI.
 
 ---
 
 ## 🛠️ Tech Stack
 
-**Backend:** Python 3.11 · FastAPI · Uvicorn · Pydantic v2 · cantools · threading  
+**Backend:** Python 3.11 · FastAPI · Uvicorn · Pydantic v2 · cantools · OpenCV · threading  
 **Frontend:** React 18 · TypeScript · Vite · Tailwind CSS · Recharts · Framer Motion · Axios  
 **Testing:** pytest · pytest-asyncio · pytest-cov
 
 ---
 
-## 📊 Simulation Scenarios
+## 📊 Vehicle Dynamics Model (backend)
 
-The engine simulates:
+The backend keeps its longitudinal dynamics model for the VCU. In the UI it is no longer a data source: speed, lead distance and risk applied to the VCU/ADAS come from dashcam perception. The model remains available through the simulation API for backend tests:
+
 1. **Normal driving** — vehicle accelerates to target speed
 2. **Obstacle approach** — obstacle at ~100m closing at -10 m/s
 3. **FCW activation** — warning at ≤50m
@@ -188,4 +213,4 @@ MIT — free to use, modify, and share.
 
 ---
 
-*Built with ❤️ to showcase embedded systems simulation, automotive protocols, and full-stack development.*
+*Built with ❤️ to showcase dashcam perception, embedded systems, automotive protocols, and full-stack development.*
