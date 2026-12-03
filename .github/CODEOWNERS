@@ -1,0 +1,9 @@
+# Sensitive configuration, CI and dependency files require maintainer review.
+/.github/ @attaouilyounes10-tech
+/.gitignore @attaouilyounes10-tech
+/.env.example @attaouilyounes10-tech
+/requirements.txt @attaouilyounes10-tech
+/frontend/package.json @attaouilyounes10-tech
+/frontend/package-lock.json @attaouilyounes10-tech
+/backend/app/vision/config.py @attaouilyounes10-tech
+/backend/app/main.py @attaouilyounes10-tech
