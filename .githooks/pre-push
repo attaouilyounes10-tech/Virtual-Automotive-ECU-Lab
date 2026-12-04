@@ -1,0 +1,54 @@
+#!/bin/sh
+# Shared guard for this repository's clones.
+# It blocks a push if any file in the commits being pushed contains a
+# private-key header for PKCS#8, RSA, EC, OpenSSH or DSA.
+# This file deliberately contains no complete key header and no secret.
+# It does not replace GitHub Secret Scanning or Push Protection.
+
+set -eu
+
+prefix='-----BEGIN '
+suffix='PRIVATE KEY-----'
+PATTERN="${prefix}(RSA |EC |OPENSSH |DSA )?${suffix}"
+ZERO_SHA='0000000000000000000000000000000000000000'
+status=0
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  # Deleting a remote branch/tag sends no file contents.
+  [ "$local_sha" = "$ZERO_SHA" ] && continue
+
+  # New branch/tag: scan every commit reachable from the pushed ref.
+  # Existing branch/tag: scan only commits not already on the remote.
+  if [ "$remote_sha" = "$ZERO_SHA" ]; then
+    commits=$(git rev-list "$local_sha" --)
+  else
+    commits=$(git rev-list "$remote_sha..$local_sha" --)
+  fi
+
+  for sha in $commits; do
+    if matches=$(git grep -I -l -E -e "$PATTERN" "$sha" -- .); then
+      {
+        printf 'pre-push: blocked %s\n' "$local_ref"
+        printf 'pre-push: commit %s contains a forbidden private-key header in:\n' "$sha"
+        printf '%s\n' "$matches" | sed 's/^/  /'
+        printf '%s\n' 'Remove the key from the file and rewrite the commit before pushing.'
+      } >&2
+      status=1
+    else
+      rc=$?
+      if [ "$rc" -gt 1 ]; then
+        printf 'pre-push: git grep failed for commit %s (exit %s).\n' "$sha" "$rc" >&2
+        status=1
+      fi
+    fi
+  done
+done
+
+if [ "$status" -ne 0 ]; then
+  printf '%s\n' 'pre-push: push aborted before sending any objects.' >&2
+fi
+
+exit "$status"

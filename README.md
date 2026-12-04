@@ -123,6 +123,20 @@ pytest backend/tests/ -v
 
 ---
 
+## 🪝 Git Hooks
+
+The shared pre-push guard lives in `.githooks/pre-push` and must be tracked with mode `100755`. After cloning, enable it once:
+
+```bash
+./scripts/install-hooks.sh
+```
+
+The installer sets `core.hooksPath=.githooks`, makes the hook executable, and verifies both its executable bit and Git mode. Setting `core.hooksPath=.githooks` replaces the default `.git/hooks` location for this clone, so hooks placed there are no longer used once the installer runs. The hook blocks private-key headers (PKCS#8, RSA, EC, OpenSSH, DSA) before objects leave the clone.
+
+Limitation: `git push --no-verify` bypasses local hooks. The guard does not replace GitHub Secret Scanning or Push Protection.
+
+---
+
 ## 📁 Project Structure
 
 ```
