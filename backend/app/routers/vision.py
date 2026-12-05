@@ -29,6 +29,9 @@ MEDIA_DIR = PROJECT_ROOT / "media"
 DEFAULT_VIDEO_NAME = "test.mp4"
 SOURCE_CONFIG_NAME = "vision_source.json"
 
+# Protège tous les globaux qui suivent. Le verrou n'est acquis qu'une fois
+# par point d'entrée (routes, `_ensure`, `_job`) : les helpers qui
+# documentent « appelant : `_lock` tenu » ne l'acquièrent jamais eux-mêmes.
 _lock = threading.Lock()
 _timeline: dict[str, Any] | None = None
 _video_path: Path | None = None
@@ -80,7 +83,10 @@ def _valid_video(name: str) -> Path | None:
 
 
 def _clear_source(missing: str | None) -> None:
-    """Vide une source devenue indisponible et invalide l'analyse en cours."""
+    """Vide une source devenue indisponible et invalide l'analyse en cours.
+
+    L'appelant doit tenir `_lock` (`_ensure_source` est le seul appelant).
+    """
     global _video_path, _cache_path, _timeline, _generation, _missing_source
     _video_path = None
     _cache_path = None
@@ -102,54 +108,57 @@ def _ensure_source() -> None:
     """
     global _video_path, _cache_path, _missing_source
 
-    if _video_path is not None:
-        if _video_path.is_file():
-            return
-        _clear_source(_video_path.name)
-        return
-
-    if _missing_source is not None:
-        # Le fichier peut avoir été restauré entre deux requêtes.
-        restored = _valid_video(_missing_source)
-        if restored is None:
-            return
-        _video_path = restored
-        _cache_path = restored.with_suffix(".analysis.json")
-        _missing_source = None
-        _state.update(status="idle", progress=0, error=None)
-        return
-
-    saved = _saved_video_name()
-    if saved is not None:
-        selected = _valid_video(saved)
-        if selected is None:
-            # La source référencée a été supprimée : ne pas basculer en silence
-            # sur une autre vidéo, le frontend doit afficher l'état explicite.
-            _clear_source(saved)
-            return
-    else:
-        default = MEDIA_DIR / DEFAULT_VIDEO_NAME
-        videos = video_files(MEDIA_DIR)
-        selected = default if default.is_file() else (videos[0] if videos else None)
-        if selected is None:
+    with _lock:
+        if _video_path is not None:
+            if _video_path.is_file():
+                return
+            _clear_source(_video_path.name)
             return
 
-    _video_path = selected
-    _cache_path = selected.with_suffix(".analysis.json")
+        if _missing_source is not None:
+            # Le fichier peut avoir été restauré entre deux requêtes.
+            restored = _valid_video(_missing_source)
+            if restored is None:
+                return
+            _video_path = restored
+            _cache_path = restored.with_suffix(".analysis.json")
+            _missing_source = None
+            _state.update(status="idle", progress=0, error=None)
+            return
+
+        saved = _saved_video_name()
+        if saved is not None:
+            selected = _valid_video(saved)
+            if selected is None:
+                # La source référencée a été supprimée : ne pas basculer en silence
+                # sur une autre vidéo, le frontend doit afficher l'état explicite.
+                _clear_source(saved)
+                return
+        else:
+            default = MEDIA_DIR / DEFAULT_VIDEO_NAME
+            videos = video_files(MEDIA_DIR)
+            selected = default if default.is_file() else (videos[0] if videos else None)
+            if selected is None:
+                return
+
+        _video_path = selected
+        _cache_path = selected.with_suffix(".analysis.json")
 
 
 def _set_video(path: Path | None) -> None:
     """Change la source active et invalide la timeline en mémoire."""
     global _video_path, _cache_path, _timeline, _generation, _missing_source
-    _video_path = path
-    _cache_path = path.with_suffix(".analysis.json") if path is not None else None
-    _timeline = None
-    _missing_source = None
-    _generation += 1
-    _state.update(status="idle", progress=0, error=None)
+    with _lock:
+        _video_path = path
+        _cache_path = path.with_suffix(".analysis.json") if path is not None else None
+        _timeline = None
+        _missing_source = None
+        _generation += 1
+        _state.update(status="idle", progress=0, error=None)
 
 
 def _cache_is_fresh() -> bool:
+    """Cache plus récent que la source (appelant : `_lock` tenu)."""
     try:
         return (
             _cache_path is not None
@@ -163,7 +172,10 @@ def _cache_is_fresh() -> bool:
 
 
 def _timeline_matches_source(data: Any) -> bool:
-    """Vérifie que la timeline décrit bien la source active."""
+    """Vérifie que la timeline décrit la source active.
+
+    Appelant : `_lock` tenu (`_load_cache` et `_ensure`).
+    """
     if _video_path is None or not isinstance(data, dict):
         return False
     video = data.get("video")
@@ -186,23 +198,24 @@ def _timeline_matches_source(data: Any) -> bool:
 
 def _load_cache() -> bool:
     global _timeline
-    if _timeline is not None:
+    with _lock:
+        if _timeline is not None:
+            return True
+        if not _cache_is_fresh():
+            return False
+        assert _cache_path is not None
+        try:
+            data = json.loads(_cache_path.read_text(encoding="utf-8"))
+        except Exception as error:  # cache corrompu : on relancera l'analyse
+            _state.update(status="error", error=str(error))
+            return False
+        if not _timeline_matches_source(data):
+            # Cache d'une autre source (même racine, autre extension) : on réanalyse.
+            _state.update(status="idle", progress=0, error=None)
+            return False
+        _timeline = data
+        _state.update(status="ready", progress=100, error=None)
         return True
-    if not _cache_is_fresh():
-        return False
-    assert _cache_path is not None
-    try:
-        data = json.loads(_cache_path.read_text(encoding="utf-8"))
-    except Exception as error:  # cache corrompu : on relancera l'analyse
-        _state.update(status="error", error=str(error))
-        return False
-    if not _timeline_matches_source(data):
-        # Cache d'une autre source (même racine, autre extension) : on réanalyse.
-        _state.update(status="idle", progress=0, error=None)
-        return False
-    _timeline = data
-    _state.update(status="ready", progress=100, error=None)
-    return True
 
 
 def _job(video_path: Path, cache_path: Path, generation: int) -> None:
@@ -211,20 +224,23 @@ def _job(video_path: Path, cache_path: Path, generation: int) -> None:
         def progress(value: float) -> None:
             # Une analyse remplacée ne doit pas écraser la progression de la
             # nouvelle source.
-            if generation != _generation:
-                return
-            _state.update(status="running", progress=int(value * 95))
+            with _lock:
+                if generation != _generation:
+                    return
+                _state.update(status="running", progress=int(value * 95))
 
         # Le cache est propre à cette vidéo : l'écrire reste correct même si la
         # source a changé entre-temps. Seule la timeline en mémoire est ignorée.
         data = analyzer.analyze(video_path, cache_path, progress_cb=progress)
-        if generation != _generation:
-            return
-        _timeline = data
-        _state.update(status="ready", progress=100, error=None)
+        with _lock:
+            if generation != _generation:
+                return
+            _timeline = data
+            _state.update(status="ready", progress=100, error=None)
     except Exception as error:
-        if generation == _generation:
-            _state.update(status="error", error=str(error))
+        with _lock:
+            if generation == _generation:
+                _state.update(status="error", error=str(error))
 
 
 def _start() -> None:
@@ -247,36 +263,45 @@ def _start() -> None:
 
 
 def _ensure() -> None:
+    """Résout la source, charge son cache ou lance l'analyse manquante.
+
+    Le verrou est acquis séparément par chaque étape, et non tenu sur
+    l'ensemble de l'appel : la résolution de la source, la lecture du cache
+    et le démarrage ne verrouillent pas les trois d'un seul tenant.
+    """
     global _timeline
     _ensure_source()
-    if _missing_source is not None:
-        return
-    if _timeline is not None:
-        if _timeline_matches_source(_timeline):
+    with _lock:
+        if _missing_source is not None:
             return
-        _timeline = None
+        if _timeline is not None:
+            if _timeline_matches_source(_timeline):
+                return
+            _timeline = None
     if _load_cache():
         return
     _start()
 
 
 def _config_payload() -> dict[str, Any]:
-    return {
-        "video": {"filename": _video_path.name} if _video_path is not None else None,
-        "videos": [{"filename": path.name} for path in video_files(MEDIA_DIR)],
-        "model": {"ready": analyzer.DEFAULT_MODEL.exists()},
-        "source_unavailable": (
-            {"filename": _missing_source} if _missing_source is not None else None
-        ),
-    }
+    with _lock:
+        return {
+            "video": {"filename": _video_path.name} if _video_path is not None else None,
+            "videos": [{"filename": path.name} for path in video_files(MEDIA_DIR)],
+            "model": {"ready": analyzer.DEFAULT_MODEL.exists()},
+            "source_unavailable": (
+                {"filename": _missing_source} if _missing_source is not None else None
+            ),
+        }
 
 
 def _pending_payload() -> dict[str, Any]:
-    return {
-        "status": _state["status"],
-        "progress": _state["progress"],
-        "error": _state["error"],
-    }
+    with _lock:
+        return {
+            "status": _state["status"],
+            "progress": _state["progress"],
+            "error": _state["error"],
+        }
 
 
 def _nearest_frame(frames: list[dict[str, Any]], target: float) -> dict[str, Any] | None:
@@ -305,13 +330,20 @@ def _nearest_frame(frames: list[dict[str, Any]], target: float) -> dict[str, Any
 
 
 def _unavailable_payload() -> dict[str, Any]:
-    name = _missing_source or ""
-    return {
-        "status": "unavailable",
-        "progress": 0,
-        "error": f"La vidéo source « {name} » n'existe plus.",
-        "source_unavailable": {"filename": name},
-    }
+    with _lock:
+        name = _missing_source or ""
+        return {
+            "status": "unavailable",
+            "progress": 0,
+            "error": f"La vidéo source « {name} » n'existe plus.",
+            "source_unavailable": {"filename": name},
+        }
+
+
+def _state_snapshot() -> tuple[str | None, dict[str, Any] | None]:
+    """Copie sous verrou de la source manquante et de la timeline active."""
+    with _lock:
+        return _missing_source, _timeline
 
 
 @router.get("/vision/config")
@@ -342,12 +374,8 @@ def vision_select_source(request: VisionSourceRequest) -> dict[str, Any]:
 
     with _lock:
         changed = _video_path is None or path != _video_path
-        if changed:
-            _set_video(path)
-        else:
-            _ensure_source()
-
     if changed:
+        _set_video(path)
         try:
             _source_config_path().write_text(
                 json.dumps({"video_filename": path.name}), encoding="utf-8"
@@ -371,7 +399,8 @@ def vision_set_mode(
     libérer le moteur.
     """
     _ensure_source()
-    if request.enabled and (_missing_source is not None or _timeline is None):
+    missing, timeline = _state_snapshot()
+    if request.enabled and (missing is not None or timeline is None):
         raise HTTPException(
             status_code=409,
             detail="Aucune analyse vidéo prête : impossible d'activer le mode vision.",
@@ -387,12 +416,13 @@ def vision_sync(
 ):
     """Applique l'image vidéo la plus proche de `t` au VCU et à l'ADAS."""
     _ensure()
-    if _missing_source is not None:
+    missing, timeline = _state_snapshot()
+    if missing is not None:
         return JSONResponse(status_code=404, content=_unavailable_payload())
-    if _timeline is None:
+    if timeline is None:
         return JSONResponse(status_code=202, content=_pending_payload())
 
-    frames = _timeline.get("frames") or []
+    frames = timeline.get("frames") or []
     if not frames:
         return JSONResponse(
             status_code=202,
@@ -422,11 +452,12 @@ def vision_sync(
 def vision_timeline():
     """Timeline complète de la source active, ou 202 pendant l'analyse."""
     _ensure()
-    if _missing_source is not None:
+    missing, timeline = _state_snapshot()
+    if missing is not None:
         return JSONResponse(status_code=404, content=_unavailable_payload())
-    if _timeline is None:
+    if timeline is None:
         return JSONResponse(status_code=202, content=_pending_payload())
-    return _timeline
+    return timeline
 
 
 @router.post("/vision/analyze", response_model=None)
@@ -434,7 +465,8 @@ def vision_reanalyze() -> dict[str, bool] | JSONResponse:
     """Force une nouvelle analyse de la source active."""
     global _timeline
     _ensure_source()
-    if _missing_source is not None:
+    missing, _ = _state_snapshot()
+    if missing is not None:
         return JSONResponse(status_code=404, content=_unavailable_payload())
     with _lock:
         _timeline = None

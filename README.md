@@ -69,7 +69,7 @@ The dashcam video is the single data source: YOLOv8 perception estimates speed, 
 | 0x300 | DASHBOARD_ALERT | Dashboard_ECU | Alert_Type, Alert_Level |
 | 0x700 | SYSTEM_DIAGNOSTICS | Diagnostic_ECU | ECU_ID, Error_Code |
 
-`BRAKE_COMMAND` is declared with `VCU` as sender in `vael_can.dbc`, but it is actually published by `ADAS_ECU` during AEB and consumed by the VCU.
+`BRAKE_COMMAND` is declared with `ADAS_ECU` as sender in `vael_can.dbc` (published by the ADAS ECU during AEB and consumed by the VCU).
 
 ---
 
@@ -77,7 +77,7 @@ The dashcam video is the single data source: YOLOv8 perception estimates speed, 
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.12+
 - Node.js 18+
 - npm 9+
 
@@ -206,7 +206,7 @@ are the only ones used by the UI.
 
 ## 🛠️ Tech Stack
 
-**Backend:** Python 3.11 · FastAPI · Uvicorn · Pydantic v2 · cantools · OpenCV · threading  
+**Backend:** Python 3.12 · FastAPI · Uvicorn · Pydantic v2 · cantools · OpenCV · threading  
 **Frontend:** React 18 · TypeScript · Vite · Tailwind CSS · Recharts · Framer Motion · Axios  
 **Testing:** pytest · pytest-asyncio · pytest-cov
 
