@@ -63,15 +63,17 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install backend dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
 
       - name: Run backend tests
-        run: python -m pytest backend/tests
+        run: python -m pytest backend/tests --cov=backend/app --cov-report=term-missing
 
   frontend:
     name: Frontend tests, typecheck and build

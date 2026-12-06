@@ -115,10 +115,14 @@ Frontend runs at **http://localhost:5173**
 
 ### 3. Run Tests
 
+The test tooling lives in `requirements-dev.txt` (it also installs the runtime
+dependencies).
+
 ```powershell
+pip install -r requirements-dev.txt
 .\scripts\run_tests.ps1
 # OR directly:
-pytest backend/tests/ -v
+pytest backend/tests/ -v --cov=backend/app --cov-report=term-missing
 ```
 
 ---
@@ -161,7 +165,8 @@ Virtual-Automotive-ECU-Lab/
 │       ├── hooks/           # useWebSocket
 │       └── services/        # apiService, mediaService, visionService, telemetrySocket, websocketService
 ├── scripts/                 # PowerShell startup scripts
-├── requirements.txt
+├── requirements.txt      # runtime dependencies
+├── requirements-dev.txt  # runtime + test tooling
 ├── pytest.ini
 └── README.md
 ```

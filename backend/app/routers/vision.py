@@ -196,6 +196,21 @@ def _timeline_matches_source(data: Any) -> bool:
     return all(before <= after for before, after in zip(times, times[1:]))
 
 
+def _timeline_is_current() -> bool:
+    """La timeline décrit-elle la source active ? (appelant : `_lock` tenu)
+
+    Contrôle O(1) pour le chemin chaud (`/vision/sync` plusieurs fois par
+    seconde) : la validité complète — noms, types et tri des trames — n'est
+    vérifiée qu'une fois, au chargement (`_timeline_matches_source`), puis la
+    timeline reste immuable. Reparcourir toutes les trames à chaque appel
+    coûtait O(n) sur les longues vidéos, verrou tenu.
+    """
+    if _timeline is None or _video_path is None:
+        return False
+    video = _timeline.get("video")
+    return isinstance(video, dict) and video.get("filename") == _video_path.name
+
+
 def _load_cache() -> bool:
     global _timeline
     with _lock:
@@ -203,11 +218,26 @@ def _load_cache() -> bool:
             return True
         if not _cache_is_fresh():
             return False
-        assert _cache_path is not None
-        try:
-            data = json.loads(_cache_path.read_text(encoding="utf-8"))
-        except Exception as error:  # cache corrompu : on relancera l'analyse
+        cache_path = _cache_path
+        video_name = _video_path.name if _video_path is not None else None
+
+    assert cache_path is not None
+    try:
+        # Lecture et parse hors verrou : un cache de longue vidéo est
+        # volumineux et bloquerait les autres routes pendant plusieurs
+        # dizaines de millisecondes.
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception as error:  # cache corrompu : on relancera l'analyse
+        with _lock:
             _state.update(status="error", error=str(error))
+        return False
+
+    with _lock:
+        if _timeline is not None:
+            return True
+        # La source a pu changer pendant la lecture : ce cache n'est alors
+        # plus celui de la vidéo active.
+        if _video_path is None or _video_path.name != video_name:
             return False
         if not _timeline_matches_source(data):
             # Cache d'une autre source (même racine, autre extension) : on réanalyse.
@@ -275,7 +305,7 @@ def _ensure() -> None:
         if _missing_source is not None:
             return
         if _timeline is not None:
-            if _timeline_matches_source(_timeline):
+            if _timeline_is_current():
                 return
             _timeline = None
     if _load_cache():
