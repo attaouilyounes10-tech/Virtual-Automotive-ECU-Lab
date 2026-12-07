@@ -489,14 +489,38 @@ def vision_sync(
 
 @router.get("/vision/timeline")
 def vision_timeline():
-    """Timeline de la source active, ou 202 + commande CLI sans cache."""
+    """Timeline de la source active, ou 202 + commande CLI sans cache.
+
+    La réponse porte la mtime du cache qui l'a produite : le frontend la
+    compare à `/vision/cache` pour repérer une réanalyse hors serveur.
+    """
     _ensure()
     missing, timeline = _state_snapshot()
     if missing is not None:
         return JSONResponse(status_code=404, content=_unavailable_payload())
     if timeline is None:
         return JSONResponse(status_code=202, content=_analysis_payload())
-    return timeline
+    with _lock:
+        mtime = _timeline_mtime
+    return {**timeline, "cache_mtime": mtime}
+
+
+@router.get("/vision/cache")
+def vision_cache_state() -> dict[str, Any]:
+    """Version du cache actif, pour détecter une réanalyse hors serveur.
+
+    Réponse minuscule (pas la timeline) que le panneau dashcam sonde pendant
+    la lecture : si la mtime diffère de celle de la timeline affichée, il
+    redemande la timeline complète.
+    """
+    _ensure()
+    missing, timeline = _state_snapshot()
+    with _lock:
+        return {
+            "mtime": _cache_mtime(),
+            "status": _state["status"],
+            "available": missing is None and timeline is not None,
+        }
 
 
 @router.post("/vision/analyze", response_model=None)

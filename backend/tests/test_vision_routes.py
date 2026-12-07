@@ -274,6 +274,8 @@ def test_rewritten_cache_is_reloaded_without_restart(
     first = client.get("/api/vision/timeline")
     assert first.status_code == 200, first.text
     assert [frame["risk"] for frame in first.json()["frames"]] == [2, 1]
+    first_mtime = client.get("/api/vision/cache").json()["mtime"]
+    assert first_mtime == first.json()["cache_mtime"]
 
     updated = {
         **timeline,
@@ -286,6 +288,11 @@ def test_rewritten_cache_is_reloaded_without_restart(
     second = client.get("/api/vision/timeline")
     assert second.status_code == 200, second.text
     assert [frame["risk"] for frame in second.json()["frames"]] == [3, 3]
+    # La sonde légère voit la nouvelle version sans renvoyer la timeline.
+    state = client.get("/api/vision/cache").json()
+    assert state["mtime"] == second.json()["cache_mtime"]
+    assert state["mtime"] != first_mtime
+    assert state["available"] is True
 
 
 def test_enabling_vision_mode_requires_a_ready_timeline(

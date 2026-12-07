@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
   getTimeline: vi.fn(),
+  getCacheState: vi.fn(),
   setSource: vi.fn(),
   setMode: vi.fn(() => Promise.resolve({ data: { vision_mode: false } })),
   sync: vi.fn(() => Promise.resolve({ data: {} })),
@@ -92,4 +93,68 @@ describe('DashcamPanel — analyse hors serveur', () => {
     ).toBeInTheDocument()
     expect(screen.queryByText(/Analyse de la vidéo en cours/)).not.toBeInTheDocument()
   })
+})
+
+describe('DashcamPanel — cache réécrit', () => {
+  const timeline = (frameCount: number, mtime: number) => ({
+    video: {
+      filename: 'clip.mp4',
+      url: '/api/media/videos/clip.mp4',
+      width: 960,
+      height: 540,
+      duration_s: 10,
+      source_fps: 30,
+      analysis_fps: 6,
+    },
+    model: 'yolov8n',
+    frames: Array.from({ length: frameCount }, (_, index) => ({
+      t: index * 0.5,
+      detections: [],
+      speed_kmh: 90,
+      lead: null,
+      lead_distance_m: null,
+      relative_speed_mps: 0,
+      ttc_s: null,
+      risk: 0,
+      fcw: false,
+      aeb: false,
+    })),
+    summary: {
+      frames: frameCount,
+      detections: 0,
+      max_speed_kmh: 90,
+      min_lead_distance_m: null,
+      aeb_frames: 0,
+      duration_s: 10,
+    },
+    cache_mtime: mtime,
+  })
+
+  it('recharge la timeline quand la CLI réécrit le cache, sans recharger la page', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline
+      .mockResolvedValueOnce({ status: 200, data: timeline(2, 1) })
+      .mockResolvedValue({ status: 200, data: timeline(3, 2) })
+    mocks.getCacheState.mockResolvedValue({
+      status: 200,
+      data: { mtime: 2, status: 'ready', available: true },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('2 images analysées')).toBeInTheDocument()
+    // La sonde voit la nouvelle mtime et redemande la timeline complète.
+    expect(
+      await screen.findByText('3 images analysées', {}, { timeout: 8000 }),
+    ).toBeInTheDocument()
+    expect(mocks.getCacheState).toHaveBeenCalled()
+    expect(mocks.getTimeline.mock.calls.length).toBeGreaterThanOrEqual(2)
+  }, 15000)
 })

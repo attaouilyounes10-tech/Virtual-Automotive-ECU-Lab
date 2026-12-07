@@ -218,8 +218,27 @@ export default function DashcamPanel() {
   useEffect(() => {
     let cancelled = false
     let timer: number | undefined
+    // mtime du cache qui a produit la timeline affichée : une valeur
+    // différente signifie que la CLI l'a réécrit pendant la lecture.
+    let shownMtime: number | null = null
 
-    const poll = async () => {
+    async function watch() {
+      if (cancelled) return
+      try {
+        const { data } = await visionService.getCacheState()
+        if (cancelled) return
+        if (data.mtime !== shownMtime) {
+          // Réanalyse hors serveur : la timeline affichée est périmée.
+          void poll()
+          return
+        }
+        timer = window.setTimeout(watch, 5000)
+      } catch {
+        if (!cancelled) timer = window.setTimeout(watch, 8000)
+      }
+    }
+
+    async function poll() {
       try {
         const response = await visionService.getTimeline()
         if (cancelled) return
@@ -240,6 +259,7 @@ export default function DashcamPanel() {
           // Le serveur n'analyse plus lui-même : la commande CLI est affichée
           // et le panneau recharge dès que le cache existe.
           setStatus(pending)
+          shownMtime = null
           timer = window.setTimeout(poll, 5000)
           return
         }
@@ -248,11 +268,14 @@ export default function DashcamPanel() {
           timer = window.setTimeout(poll, 1500)
           return
         }
-        setTimeline(data as VisionTimeline)
+        const next = data as VisionTimeline
+        setTimeline(next)
+        shownMtime = next.cache_mtime ?? null
         setStatus({ status: 'ready', progress: 100, error: null })
         setLoadError(null)
         retriedVideoError.current = false
         void refreshConfig()
+        timer = window.setTimeout(watch, 5000)
       } catch {
         if (cancelled) return
         setLoadError("Impossible de charger l'analyse vision.")
@@ -260,7 +283,7 @@ export default function DashcamPanel() {
       }
     }
 
-    poll()
+    void poll()
     return () => {
       cancelled = true
       if (timer) window.clearTimeout(timer)

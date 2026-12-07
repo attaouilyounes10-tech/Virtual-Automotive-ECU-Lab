@@ -47,6 +47,14 @@ export interface VisionTimeline {
     aeb_frames: number
     duration_s: number
   }
+  // mtime du cache qui a produit cette timeline (détection de réanalyse).
+  cache_mtime?: number | null
+}
+
+export interface VisionCacheState {
+  mtime: number | null
+  status: VisionAnalysisStatus
+  available: boolean
 }
 
 export type VisionAnalysisStatus =
