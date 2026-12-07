@@ -12,6 +12,8 @@ from backend.app.canbus.bus import CANBus
 from backend.app.ecus.adas_ecu import ADAS_Ecu
 from backend.app.ecus.vcu import VCU_Ecu
 from backend.app.ecus.dashboard_ecu import Dashboard_Ecu
+from backend.app.ecus.diagnostic_ecu import Diagnostic_Ecu
+from backend.app.canbus.frame import CANFrame
 from backend.app.canbus.dbc_loader import CANDbcLoader
 
 
@@ -436,6 +438,48 @@ class TestDashboard_Ecu:
         assert ecu.current_alert_type == 0
         assert ecu.current_alert_level == 0
 
+    def test_dashboard_alert_clears_when_risk_falls_back(self, can_bus, dbc_loader):
+        """Régression a587b1d9 : le risque qui retombe doit éteindre l'alerte.
+
+        Avant le correctif, `_evaluate_alert` ne faisait qu'empiler les
+        alertes : le tableau de bord restait bloqué au niveau 3 alors que la
+        vidéo ne présentait plus de danger.
+        """
+        ecu = Dashboard_Ecu(ecus_id="dash_010", can_bus=can_bus)
+
+        def publish_risk(risk: int) -> None:
+            signal_values = {
+                "ADAS_Active": 1,
+                "ADAS_Mode": 1,
+                "Vehicle_Detected": 1 if risk else 0,
+                "Obstacle_Distance_m": 10.0 if risk else 0.0,
+                "Relative_Speed_mps": -5.0,
+                "Collision_Risk_Level": risk,
+                "FCW_Active": 1 if risk >= 2 else 0,
+                "AEB_Active": 1 if risk >= 3 else 0,
+                "Reserved": 0,
+            }
+            encoded = dbc_loader.encode_message(0x100, signal_values)
+            ecu._handle_can_message(CANFrame(id=0x100, data=encoded, dlc=len(encoded)))
+
+        def last_alert_signals() -> dict:
+            frames = [f for f in can_bus.get_message_history() if f.id == 0x300]
+            assert frames, "aucune trame DASHBOARD_ALERT publiée"
+            return dbc_loader.decode_can_frame(frames[-1].id, frames[-1].data)["signals"]
+
+        publish_risk(3)
+        assert ecu.current_alert_type == 1
+        assert ecu.current_alert_level == 3
+        assert last_alert_signals()["Alert_Active"] == 1
+
+        publish_risk(0)
+        assert ecu.current_alert_type == 0
+        assert ecu.current_alert_level == 0
+        signals = last_alert_signals()
+        assert signals["Alert_Type"] == 0
+        assert signals["Alert_Level"] == 0
+        assert signals["Alert_Active"] == 0
+
     def test_dashboard_get_status(self, can_bus):
         """Test la récupération du statut Dashboard."""
         ecu = Dashboard_Ecu(ecus_id="dash_009", can_bus=can_bus)
@@ -445,6 +489,56 @@ class TestDashboard_Ecu:
         assert status["active"] is True
         assert "current_speed_kmh" in status
         assert "alert_count" in status
+
+
+# ============================================================================
+# TESTS DIAGNOSTIC ECU
+# ============================================================================
+
+class TestDiagnostic_Ecu:
+    """Tests pour l'ECU Diagnostic (heartbeat de supervision)."""
+
+    @staticmethod
+    def _vehicle_status_frame(dbc_loader) -> CANFrame:
+        signal_values = {
+            "Vehicle_Speed_kmh": 50.0,
+            "Target_Speed_kmh": 50.0,
+            "Acceleration_mps2": 0.0,
+            "Throttle_Position_Pct": 10.0,
+            "Brake_Pressure_Bar": 0.0,
+        }
+        encoded = dbc_loader.encode_message(0x200, signal_values)
+        return CANFrame(id=0x200, data=encoded, dlc=len(encoded))
+
+    def test_activity_publishes_0x700_without_simulation_loop(self, can_bus, dbc_loader):
+        """Régression a587b1d9 : le bus vivant suffit, sans appeler `step()`.
+
+        L'interface pilote le bus par `/vision/sync` sans démarrer la boucle de
+        simulation : avant le correctif, 0x700 n'était jamais publié et le bus
+        n'avait aucun trafic de supervision.
+        """
+        ecu = Diagnostic_Ecu(ecus_id="diag_001", can_bus=can_bus)
+        assert ecu.published_count == 0
+
+        can_bus.publish(self._vehicle_status_frame(dbc_loader))
+
+        assert ecu.published_count == 1
+        diagnostics = [f for f in can_bus.get_message_history() if f.id == 0x700]
+        assert len(diagnostics) == 1
+        decoded = dbc_loader.decode_can_frame(diagnostics[0].id, diagnostics[0].data)
+        assert decoded["signals"]["ECU_ID"] == Diagnostic_Ecu.ECU_ID
+
+    def test_activity_heartbeat_keeps_its_cadence(self, can_bus, dbc_loader):
+        """Le heartbeat reste à 1 Hz : pas une trame 0x700 par trame reçue."""
+        ecu = Diagnostic_Ecu(ecus_id="diag_002", can_bus=can_bus)
+        frame = self._vehicle_status_frame(dbc_loader)
+
+        for _ in range(3):
+            can_bus.publish(frame)
+
+        assert ecu.published_count == 1
+        diagnostics = [f for f in can_bus.get_message_history() if f.id == 0x700]
+        assert len(diagnostics) == 1
 
 
 # ============================================================================

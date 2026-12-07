@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from backend.app.api.dependencies import get_simulation_engine
 from backend.app.main import app
 from backend.app.routers import vision
+from backend.app.vision import analyzer
 
 
 def _frame(t: float, speed: float, distance: float | None, risk: int) -> dict:
@@ -181,6 +183,37 @@ def test_timeline_must_be_sorted_and_numeric(
 
     malformed = {**timeline, "frames": [{"t": "pas un nombre"}]}
     assert vision._timeline_matches_source(malformed) is False
+
+
+def test_cache_with_stale_config_fingerprint_is_rejected(
+    monkeypatch, tmp_path: Path, timeline: dict
+) -> None:
+    """Régression a587b1d9 : changer un seuil doit invalider le cache existant.
+
+    Avant le correctif, une timeline analysée avec d'autres réglages de
+    perception était servie telle quelle : modifier la distance d'urgence AEB
+    ne pouvait donc jamais déclencher l'AEB sur une vidéo déjà analysée.
+    """
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    monkeypatch.setattr(vision, "_timeline", None)
+
+    stale = {**timeline, "config_fingerprint": "0" * 40}
+    cache.write_text(json.dumps(stale), encoding="utf-8")
+
+    assert vision._load_cache() is False
+    assert vision._timeline is None
+    assert vision._state["status"] == "idle"
+
+    current = {**timeline, "config_fingerprint": analyzer.analysis_fingerprint()}
+    cache.write_text(json.dumps(current), encoding="utf-8")
+
+    assert vision._load_cache() is True
+    assert vision._timeline is not None
+    assert vision._state["status"] == "ready"
 
 
 def test_enabling_vision_mode_requires_a_ready_timeline(
