@@ -43,7 +43,7 @@ def reset_vision_state(monkeypatch):
     monkeypatch.setattr(vision, "_timeline", None)
     monkeypatch.setattr(vision, "_timeline_mtime", None)
     monkeypatch.setattr(vision, "_missing_source", None)
-    monkeypatch.setattr(vision, "_state", {"status": "idle", "progress": 0, "error": None})
+    monkeypatch.setattr(vision, "_state", {"status": "idle", "error": None})
 
 
 @pytest.fixture
@@ -289,10 +289,10 @@ def test_rewritten_cache_is_reloaded_without_restart(
     assert second.status_code == 200, second.text
     assert [frame["risk"] for frame in second.json()["frames"]] == [3, 3]
     # La sonde légère voit la nouvelle version sans renvoyer la timeline.
-    state = client.get("/api/vision/cache").json()
-    assert state["mtime"] == second.json()["cache_mtime"]
-    assert state["mtime"] != first_mtime
-    assert state["available"] is True
+    assert client.get("/api/vision/cache").json() == {
+        "mtime": second.json()["cache_mtime"]
+    }
+    assert second.json()["cache_mtime"] != first_mtime
 
 
 def test_enabling_vision_mode_requires_a_ready_timeline(

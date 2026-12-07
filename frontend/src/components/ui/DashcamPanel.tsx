@@ -195,7 +195,7 @@ export default function DashcamPanel() {
     setFrame(null)
     setPlaying(false)
     setAutoplayBlocked(false)
-    setStatus({ status: 'running', progress: 0, error: null })
+    setStatus(null)
     lastSync.current = -1
     setRefreshKey((value) => value + 1)
     void refreshConfig()
@@ -271,7 +271,7 @@ export default function DashcamPanel() {
         const next = data as VisionTimeline
         setTimeline(next)
         shownMtime = next.cache_mtime ?? null
-        setStatus({ status: 'ready', progress: 100, error: null })
+        setStatus({ status: 'ready', error: null })
         setLoadError(null)
         retriedVideoError.current = false
         void refreshConfig()
@@ -378,7 +378,7 @@ export default function DashcamPanel() {
     // Pendant la nouvelle analyse, la physique reprend la main plutôt que de
     // rejouer en boucle la dernière image de l'ancienne source.
     releaseVisionMode()
-    setStatus({ status: 'running', progress: 0, error: null })
+    setStatus(null)
     try {
       const response = await visionService.setSource(filename)
       setConfig(response.data)
@@ -386,7 +386,7 @@ export default function DashcamPanel() {
       setRefreshKey((value) => value + 1)
     } catch {
       setLoadError('Impossible de sélectionner cette vidéo.')
-      setStatus({ status: 'error', progress: 0, error: null })
+      setStatus({ status: 'error', error: null })
       void refreshConfig()
     }
   }, [refreshConfig])
@@ -435,7 +435,6 @@ export default function DashcamPanel() {
 
   if (!timeline) {
     const failed = status?.status === 'error' || loadError
-    const downloading = status?.status === 'downloading_model'
     const analysisRequired = status?.status === 'analysis_required'
     const empty = config !== null && !config.video && config.videos.length === 0
     return (
@@ -493,22 +492,7 @@ export default function DashcamPanel() {
             Aucune vidéo chargée, importez une séquence dashcam.
           </p>
         ) : (
-          <>
-            <p className="text-sm text-gray-400">
-              {downloading
-                ? 'Téléchargement du modèle YOLOv8n…'
-                : `Analyse de la vidéo en cours… ${status?.progress ?? 0}%`}
-            </p>
-            <div className="h-2 bg-gray-800 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-primary to-cyan-400 transition-all"
-                style={{ width: `${downloading ? 5 : status?.progress ?? 0}%` }}
-              />
-            </div>
-            <p className="text-xs text-gray-500">
-              Détection YOLOv8n et suivi des véhicules. La première analyse prend environ une minute.
-            </p>
-          </>
+          <p className="text-sm text-gray-400">Chargement de l'analyse vidéo…</p>
         )}
       </section>
     )

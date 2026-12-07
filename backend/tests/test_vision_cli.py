@@ -24,9 +24,7 @@ def reset_vision_state(monkeypatch):
     monkeypatch.setattr(vision, "_timeline", None)
     monkeypatch.setattr(vision, "_timeline_mtime", None)
     monkeypatch.setattr(vision, "_missing_source", None)
-    monkeypatch.setattr(
-        vision, "_state", {"status": "idle", "progress": 0, "error": None}
-    )
+    monkeypatch.setattr(vision, "_state", {"status": "idle", "error": None})
 
 
 def _fake_timeline(video: Path) -> dict:

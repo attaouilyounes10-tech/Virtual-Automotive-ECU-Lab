@@ -53,14 +53,9 @@ export interface VisionTimeline {
 
 export interface VisionCacheState {
   mtime: number | null
-  status: VisionAnalysisStatus
-  available: boolean
 }
 
 export type VisionAnalysisStatus =
-  | 'idle'
-  | 'running'
-  | 'downloading_model'
   | 'ready'
   | 'error'
   | 'unavailable'
@@ -73,7 +68,6 @@ export interface VisionSourceUnavailable {
 
 export interface VisionStatus {
   status: VisionAnalysisStatus
-  progress: number
   error: string | null
   source_unavailable?: VisionSourceUnavailable | null
   filename?: string | null

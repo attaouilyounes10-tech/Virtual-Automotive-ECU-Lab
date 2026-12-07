@@ -1,5 +1,5 @@
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
@@ -35,6 +35,13 @@ vi.mock('../../../contexts/VideoSourceContext', () => {
 
 import DashcamPanel from '../DashcamPanel'
 
+// Les mocks sont partagés par le fichier : sans remise à zéro, les appels d'un
+// test précédent (panneau encore monté) s'ajoutent à ceux du suivant et
+// masquent une double requête.
+beforeEach(() => {
+  vi.clearAllMocks()
+})
+
 describe('DashcamPanel — source supprimée', () => {
   it('affiche un état explicite quand la vidéo référencée n’existe plus', async () => {
     mocks.getConfig.mockResolvedValue({
@@ -49,7 +56,6 @@ describe('DashcamPanel — source supprimée', () => {
       status: 404,
       data: {
         status: 'unavailable',
-        progress: 0,
         error: "La vidéo source « disparue.mp4 » n'existe plus.",
         source_unavailable: { filename: 'disparue.mp4' },
       },
@@ -78,7 +84,6 @@ describe('DashcamPanel — analyse hors serveur', () => {
       status: 202,
       data: {
         status: 'analysis_required',
-        progress: 0,
         error: null,
         filename: 'clip.mp4',
         command: 'python -m backend.app.vision.cli "clip.mp4"',
@@ -142,19 +147,19 @@ describe('DashcamPanel — cache réécrit', () => {
     mocks.getTimeline
       .mockResolvedValueOnce({ status: 200, data: timeline(2, 1) })
       .mockResolvedValue({ status: 200, data: timeline(3, 2) })
-    mocks.getCacheState.mockResolvedValue({
-      status: 200,
-      data: { mtime: 2, status: 'ready', available: true },
-    })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 2 } })
 
     render(<DashcamPanel />)
 
     expect(await screen.findByText('2 images analysées')).toBeInTheDocument()
+    expect(mocks.getTimeline).toHaveBeenCalledTimes(1)
     // La sonde voit la nouvelle mtime et redemande la timeline complète.
     expect(
       await screen.findByText('3 images analysées', {}, { timeout: 8000 }),
     ).toBeInTheDocument()
-    expect(mocks.getCacheState).toHaveBeenCalled()
-    expect(mocks.getTimeline.mock.calls.length).toBeGreaterThanOrEqual(2)
+    // Une seule sonde et une seule requête supplémentaire : pas de double
+    // chargement caché derrière la mise à jour à chaud.
+    expect(mocks.getCacheState).toHaveBeenCalledTimes(1)
+    expect(mocks.getTimeline).toHaveBeenCalledTimes(2)
   }, 15000)
 })
