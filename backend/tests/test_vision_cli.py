@@ -1,0 +1,85 @@
+"""Tests du point d'entrée CLI d'analyse hors serveur.
+
+Le faux analyseur remplace `analyzer.analyze` : aucune inférence YOLO n'est
+lancée, mais le contrat testé est bien celui du CLI — écrire le cache à
+l'endroit et au format que le routeur vision recharge.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from backend.app.routers import vision
+from backend.app.vision import analyzer, cli
+
+
+@pytest.fixture(autouse=True)
+def reset_vision_state(monkeypatch):
+    """Isole l'état module du routeur, comme les autres tests vision."""
+    monkeypatch.setattr(vision, "_video_path", None)
+    monkeypatch.setattr(vision, "_cache_path", None)
+    monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_missing_source", None)
+    monkeypatch.setattr(
+        vision, "_state", {"status": "idle", "progress": 0, "error": None}
+    )
+
+
+def _fake_timeline(video: Path) -> dict:
+    """Timeline minimale conforme au format que le routeur valide."""
+    return {
+        "config_fingerprint": analyzer.analysis_fingerprint(),
+        "video": {
+            "filename": video.name,
+            "url": f"/api/media/videos/{video.name}",
+            "width": 960,
+            "height": 540,
+            "duration_s": 2.0,
+            "source_fps": 30.0,
+            "analysis_fps": 6.0,
+        },
+        "frames": [
+            {"t": 0.0, "risk": 0, "speed_kmh": 90.0},
+            {"t": 0.5, "risk": 3, "speed_kmh": 92.0},
+        ],
+    }
+
+
+def test_cli_writes_a_cache_the_router_reloads(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    written: list[Path] = []
+
+    def fake_analyze(
+        video_path: Path, output_path: Path | None = None, **kwargs
+    ) -> dict:
+        # Même contrat que `analyzer.analyze` : écrit la timeline sur disque
+        # et renvoie le dictionnaire.
+        assert output_path is not None
+        timeline = _fake_timeline(video_path)
+        output_path.write_text(json.dumps(timeline), encoding="utf-8")
+        written.append(output_path)
+        return timeline
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+
+    assert cli.main([str(video)]) == 0
+
+    cache = cli.cache_path_for(video)
+    assert written == [cache]
+    assert cache.is_file()
+    assert "cache écrit" in capsys.readouterr().out
+
+    # Le cache est écrit là où le routeur le cherche…
+    vision._set_video(video)
+    assert vision._cache_path == cache
+
+    # … et il le recharge sans relancer d'analyse.
+    assert vision._load_cache() is True
+    assert vision._state["status"] == "ready"
+    assert [frame["risk"] for frame in vision._timeline["frames"]] == [0, 3]

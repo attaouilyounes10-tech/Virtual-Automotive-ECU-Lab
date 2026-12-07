@@ -18,7 +18,7 @@ import argparse
 import collections
 import sys
 from pathlib import Path
-from typing import Callable, Sequence, TextIO
+from typing import Any, Callable, Sequence, TextIO
 
 from . import analyzer
 
@@ -66,19 +66,20 @@ def cache_path_for(video: Path) -> Path:
 
 def progress_printer(stream: TextIO) -> Callable[[float], None]:
     """Affiche la progression en pourcentage, sans inonder le terminal."""
-    last = [-1]
+    last = -1
 
     def report(value: float) -> None:
+        nonlocal last
         percent = min(100, int(value * 100))
-        if percent != last[0]:
-            last[0] = percent
+        if percent != last:
+            last = percent
             stream.write(f"\r  {percent:3d}%")
             stream.flush()
 
     return report
 
 
-def summarize(timeline: dict, video: Path, cache: Path) -> str:
+def summarize(timeline: dict[str, Any], video: Path, cache: Path) -> str:
     """Résumé lisible : trames, durée et répartition des niveaux de risque."""
     frames = timeline.get("frames", [])
     counts = collections.Counter(frame.get("risk", 0) for frame in frames)
@@ -106,11 +107,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         timeline = analyzer.analyze(video, cache, progress_cb=report)
     except Exception as error:  # modèle manquant, vidéo illisible, etc.
-        print(f"\nÉchec de l'analyse : {error}", file=sys.stderr)
-        return 1
-    finally:
         if report is not None:
-            print(file=sys.stderr)
+            print(file=sys.stderr)  # termine la ligne de progression
+        print(f"Échec de l'analyse : {error}", file=sys.stderr)
+        return 1
+    if report is not None:
+        print(file=sys.stderr)
 
     print(summarize(timeline, video, cache))
     return 0
