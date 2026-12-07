@@ -11,6 +11,7 @@ pure et n'est jamais prioritaire.
 
 from __future__ import annotations
 
+import time
 from typing import Dict, Any
 from datetime import datetime
 
@@ -46,6 +47,10 @@ class Diagnostic_Ecu:
         self.frames_observed = 0
         self.published_count = 0
         self._last_publish_uptime = 0.0
+        # Publication déclenchée par l'activité du bus : l'interface pilote le
+        # bus par `/vision/sync` sans démarrer la boucle de simulation, donc
+        # `step()` n'est jamais appelé et 0x700 n'était jamais publié.
+        self._last_activity_publish_ts = 0.0
 
         self.subscriber = CANSubscriber(
             subscriber_id=f"Diagnostic_ECU_{ecus_id}",
@@ -60,6 +65,23 @@ class Diagnostic_Ecu:
         self.message_history.append(frame)
         if len(self.message_history) > 100:
             self.message_history = self.message_history[-100:]
+
+        # Heartbeat de supervision : tant que le bus vit, 0x700 est publié à
+        # cadence fixe, même sans boucle de simulation. La trame 0x700
+        # elle-même est ignorée pour ne pas récursionner.
+        if frame.id != self.CAN_ID_SYSTEM_DIAGNOSTICS:
+            self._publish_if_due()
+
+    def _publish_if_due(self) -> None:
+        """Publie SYSTEM_DIAGNOSTICS si le délai de supervision est écoulé."""
+        now = time.monotonic()
+        if (
+            self.published_count
+            and (now - self._last_activity_publish_ts) < self.PUBLISH_INTERVAL_S
+        ):
+            return
+        self._last_activity_publish_ts = now
+        self.publish_system_diagnostics()
 
     def step(self, delta_time: float) -> None:
         """Avance l'horloge de supervision et publie 0x700 à cadence fixe."""
@@ -132,4 +154,5 @@ class Diagnostic_Ecu:
         self.frames_observed = 0
         self.published_count = 0
         self._last_publish_uptime = 0.0
+        self._last_activity_publish_ts = 0.0
         self.message_history.clear()

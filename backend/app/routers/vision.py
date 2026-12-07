@@ -243,6 +243,12 @@ def _load_cache() -> bool:
             # Cache d'une autre source (même racine, autre extension) : on réanalyse.
             _state.update(status="idle", progress=0, error=None)
             return False
+        if data.get("config_fingerprint") != analyzer.analysis_fingerprint():
+            # Réglages de perception modifiés depuis l'analyse (seuils de
+            # risque, modèle, géométrie) : la timeline ne reflète plus la
+            # configuration courante, on réanalyse.
+            _state.update(status="idle", progress=0, error=None)
+            return False
         _timeline = data
         _state.update(status="ready", progress=100, error=None)
         return True

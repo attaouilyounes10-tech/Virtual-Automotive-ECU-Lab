@@ -92,6 +92,49 @@ def ensure_model(model_path: Path | None = None) -> Path:
 
 # Constants now come from backend.app.vision.config (env-overridable).
 
+# Réglages qui changent le contenu d'une timeline : un cache produit avec
+# d'autres valeurs (modèle, seuils de risque, géométrie) doit être réanalysé
+# au lieu d'être servi tel quel.
+_FINGERPRINT_KEYS = (
+    "YOLO_MODEL",
+    "MODEL_SHA1",
+    "IMGSZ",
+    "CONFIDENCE_THRESHOLD",
+    "NMS_THRESHOLD",
+    "TRACK_HISTORY",
+    "TRACK_HYSTERESIS",
+    "TRUCK_CAR_ASPECT_RATIO_MAX",
+    "TRUCK_CAR_RELATIVE_AREA_MAX",
+    "D_DANGER_M",
+    "D_SAFE_M",
+    "TTC_AEB_S",
+    "TTC_WARN_S",
+    "RISK_HYSTERESIS_M",
+    "RISK_HYSTERESIS_TTC_S",
+    "ANALYSIS_WIDTH",
+    "ANALYSIS_HEIGHT",
+    "DETECTION_FPS",
+    "FOCAL_PX",
+    "DASH_PERIOD_M",
+    "EGO_LANE_MIN_X",
+    "EGO_LANE_MAX_X",
+    "VEHICLE_CLASSES",
+    "REAL_WIDTH_M",
+)
+
+
+def analysis_fingerprint() -> str:
+    """Empreinte des réglages qui influencent le contenu de la timeline.
+
+    Stockée avec l'analyse puis comparée au chargement : modifier un seuil
+    (par exemple la distance d'urgence AEB) invalide les caches existants.
+    """
+    settings = {key: globals()[key] for key in _FINGERPRINT_KEYS}
+    payload = json.dumps(
+        settings, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
 
 def _iou(a: list[float], b: list[float]) -> float:
     x1, y1 = max(a[0], b[0]), max(a[1], b[1])
@@ -569,6 +612,7 @@ def analyze(
         frame["aeb"] = aeb
 
     result = {
+        "config_fingerprint": analysis_fingerprint(),
         "video": {
             "filename": video_path.name,
             "url": f"/api/media/videos/{quote(video_path.name)}",

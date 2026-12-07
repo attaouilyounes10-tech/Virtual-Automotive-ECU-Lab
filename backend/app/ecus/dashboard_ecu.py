@@ -111,15 +111,7 @@ class Dashboard_Ecu:
         self.fcw_active = bool(signals.get("FCW_Active", 0))
         self.aeb_active = bool(signals.get("AEB_Active", 0))
 
-        # Génération d'alerte si risque de collision
-        if self.collision_risk_level >= self.ALERT_COLLISION_RISK_LEVEL:
-            self._raise_alert(
-                alert_type=1,  # Alerte collision
-                alert_level=self.collision_risk_level,
-                message_id=100,
-                alert_value=int(self.obstacle_distance_m * 100),  # cm
-                active=True,
-            )
+        self._evaluate_alert()
 
     def _process_collision_warning(self, signals: Dict[str, Any]) -> None:
         """Traite une trame COLLISION_WARNING reçue."""
@@ -142,14 +134,41 @@ class Dashboard_Ecu:
         self.target_speed_kmh = signals.get("Target_Speed_kmh", 0.0)
         self.brake_pressure_bar = signals.get("Brake_Pressure_Bar", 0.0)
 
-        # Alerte si vitesse excessive
-        if self.current_speed_kmh > self.ALERT_SPEED_LIMIT_KMH:
+        self._evaluate_alert()
+
+    def _evaluate_alert(self) -> None:
+        """Recalcule l'alerte active à partir de l'état courant.
+
+        Recalculer (au lieu de seulement empiler les alertes) permet de
+        publier une trame de fin quand le risque retombe : sans cela, le
+        tableau de bord restait bloqué sur la dernière alerte de collision
+        alors que la vidéo ne présentait plus aucun danger.
+        """
+        if self.collision_risk_level >= self.ALERT_COLLISION_RISK_LEVEL:
+            self._raise_alert(
+                alert_type=1,  # Alerte collision
+                alert_level=self.collision_risk_level,
+                message_id=100,
+                alert_value=int(self.obstacle_distance_m * 100),  # cm
+                active=True,
+            )
+        elif self.current_speed_kmh > self.ALERT_SPEED_LIMIT_KMH:
             self._raise_alert(
                 alert_type=3,  # Alerte vitesse excessive
                 alert_level=2,
                 message_id=102,
                 alert_value=int(self.current_speed_kmh),
                 active=True,
+            )
+        elif self.current_alert_level != 0:
+            self.current_alert_type = 0
+            self.current_alert_level = 0
+            self.publish_dashboard_alert(
+                alert_type=0,
+                alert_level=0,
+                message_id=0,
+                alert_value=0,
+                active=False,
             )
 
     def _raise_alert(
