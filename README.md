@@ -100,6 +100,19 @@ uvicorn backend.app.main:app --reload --port 8000
 Backend runs at **http://localhost:8000**  
 Swagger UI: **http://localhost:8000/api/docs**
 
+#### Analyse hors serveur
+
+Une vidéo sans cache est analysée dans un thread du serveur (environ cinq
+minutes pour une vidéo de trois minutes) et les autres routes répondent
+lentement pendant ce temps. Pour garder l'API réactive, analysez la vidéo
+dans un processus séparé : le cache écrit est celui que le serveur recharge.
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.app.vision.cli media/nuit-f36634a83a.mp4
+# nom de fichier seul : cherché dans media/
+.\.venv\Scripts\python.exe -m backend.app.vision.cli nuit-f36634a83a.mp4
+```
+
 ### 2. Frontend
 
 ```powershell
