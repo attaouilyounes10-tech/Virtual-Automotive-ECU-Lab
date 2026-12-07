@@ -41,7 +41,6 @@ def reset_vision_state(monkeypatch):
     monkeypatch.setattr(vision, "_cache_path", None)
     monkeypatch.setattr(vision, "_timeline", None)
     monkeypatch.setattr(vision, "_missing_source", None)
-    monkeypatch.setattr(vision, "_generation", 0)
     monkeypatch.setattr(vision, "_state", {"status": "idle", "progress": 0, "error": None})
 
 
@@ -93,19 +92,54 @@ def test_sync_applies_metrics_to_vcu_and_adas(
     assert engine.vehicle_state["fcw_active"] is True
 
 
-def test_sync_returns_202_while_analysis_runs(
-    client: TestClient, monkeypatch
+def test_missing_cache_returns_the_cli_command_instead_of_analyzing(
+    client: TestClient, monkeypatch, tmp_path: Path
 ) -> None:
+    """Sans cache, le serveur ne lance aucune analyse : il donne la commande."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
     monkeypatch.setattr(vision, "_timeline", None)
-    monkeypatch.setattr(vision, "_load_cache", lambda: False)
-    monkeypatch.setattr(vision, "_ensure_source", lambda: None)
-    monkeypatch.setattr(vision, "_start", lambda: None)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("le serveur ne doit jamais analyser la vidéo")
+
+    monkeypatch.setattr(analyzer, "analyze", fail)
+
+    for response in (
+        client.get("/api/vision/timeline"),
+        client.post("/api/vision/sync", json={"t": 1.0}),
+    ):
+        assert response.status_code == 202, response.text
+        body = response.json()
+        assert body["status"] == "analysis_required"
+        assert "backend.app.vision.cli" in body["command"]
+        assert str(video) in body["command"]
+        assert body["filename"] == "clip.mp4"
+
+
+def test_reanalyze_endpoint_only_invalidates_the_cache(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    cache.write_text(json.dumps({**timeline, "config_fingerprint": "0" * 40}), "utf-8")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    monkeypatch.setattr(vision, "_timeline", timeline)
     monkeypatch.setattr(
-        vision, "_state", {"status": "running", "progress": 42, "error": None}
+        analyzer, "analyze", lambda *a, **k: pytest.fail("analyse serveur interdite")
     )
-    response = client.post("/api/vision/sync", json={"t": 3.0})
-    assert response.status_code == 202
-    assert response.json()["progress"] == 42
+
+    response = client.post("/api/vision/analyze")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "analysis_required"
+    assert "backend.app.vision.cli" in response.json()["command"]
+    assert not cache.exists()
+    assert vision._timeline is None
 
 
 def test_mode_toggle_restores_physics(
@@ -135,7 +169,6 @@ def test_config_lists_and_selects_source(
     monkeypatch.setattr(vision, "_video_path", None)
     monkeypatch.setattr(vision, "_cache_path", None)
     monkeypatch.setattr(vision, "_timeline", None)
-    monkeypatch.setattr(vision, "_start", lambda: None)
     (tmp_path / "clip.mp4").write_bytes(b"video")
     (tmp_path / "second.mp4").write_bytes(b"video2")
 
@@ -206,7 +239,8 @@ def test_cache_with_stale_config_fingerprint_is_rejected(
 
     assert vision._load_cache() is False
     assert vision._timeline is None
-    assert vision._state["status"] == "idle"
+    # Le serveur n'analyse plus : le cache périmé mène à la commande CLI.
+    assert vision._state["status"] == "analysis_required"
 
     current = {**timeline, "config_fingerprint": analyzer.analysis_fingerprint()}
     cache.write_text(json.dumps(current), encoding="utf-8")
@@ -268,7 +302,6 @@ def test_corrupted_source_config_is_ignored(
     (tmp_path / "clip.mp4").write_bytes(b"video")
     (tmp_path / "vision_source.json").write_text("[]", encoding="utf-8")
     monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
-    monkeypatch.setattr(vision, "_start", lambda: None)
 
     response = client.get("/api/vision/config")
 
@@ -285,7 +318,6 @@ def test_persisted_missing_source_is_reported_without_silent_fallback(
         '{"video_filename": "gone.mp4"}', encoding="utf-8"
     )
     monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
-    monkeypatch.setattr(vision, "_start", lambda: None)
 
     config = client.get("/api/vision/config").json()
     assert config["video"] is None

@@ -56,6 +56,8 @@ export type VisionAnalysisStatus =
   | 'ready'
   | 'error'
   | 'unavailable'
+  // Le serveur n'analyse plus : le cache doit être produit par la CLI.
+  | 'analysis_required'
 
 export interface VisionSourceUnavailable {
   filename: string
@@ -66,6 +68,8 @@ export interface VisionStatus {
   progress: number
   error: string | null
   source_unavailable?: VisionSourceUnavailable | null
+  filename?: string | null
+  command?: string | null
 }
 
 export interface VisionConfig {

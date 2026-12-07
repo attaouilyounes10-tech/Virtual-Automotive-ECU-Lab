@@ -9,6 +9,7 @@ temps de lecture courant ; le backend applique l'image correspondante au VCU et
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,10 @@ _timeline: dict[str, Any] | None = None
 _video_path: Path | None = None
 _cache_path: Path | None = None
 _missing_source: str | None = None
-_generation = 0
 _state: dict[str, Any] = {"status": "idle", "progress": 0, "error": None}
+# Le serveur n'analyse jamais : sans cache à jour, il répond qu'il faut lancer
+# la CLI d'analyse hors serveur.
+_ANALYSIS_REQUIRED = "analysis_required"
 
 
 class VisionSyncRequest(BaseModel):
@@ -87,12 +90,11 @@ def _clear_source(missing: str | None) -> None:
 
     L'appelant doit tenir `_lock` (`_ensure_source` est le seul appelant).
     """
-    global _video_path, _cache_path, _timeline, _generation, _missing_source
+    global _video_path, _cache_path, _timeline, _missing_source
     _video_path = None
     _cache_path = None
     _timeline = None
     _missing_source = missing
-    _generation += 1
     _state.update(
         status="unavailable" if missing else "idle",
         progress=0,
@@ -147,13 +149,12 @@ def _ensure_source() -> None:
 
 def _set_video(path: Path | None) -> None:
     """Change la source active et invalide la timeline en mémoire."""
-    global _video_path, _cache_path, _timeline, _generation, _missing_source
+    global _video_path, _cache_path, _timeline, _missing_source
     with _lock:
         _video_path = path
         _cache_path = path.with_suffix(".analysis.json") if path is not None else None
         _timeline = None
         _missing_source = None
-        _generation += 1
         _state.update(status="idle", progress=0, error=None)
 
 
@@ -212,11 +213,17 @@ def _timeline_is_current() -> bool:
 
 
 def _load_cache() -> bool:
+    """Charge le cache de la source active, sinon signale l'analyse requise.
+
+    Chaque échec laisse `_state` sur `analysis_required` : aucun chemin ne
+    démarre d'analyse, c'est la CLI qui produit le cache.
+    """
     global _timeline
     with _lock:
         if _timeline is not None:
             return True
         if not _cache_is_fresh():
+            _state.update(status=_ANALYSIS_REQUIRED, progress=0, error=None)
             return False
         cache_path = _cache_path
         video_name = _video_path.name if _video_path is not None else None
@@ -227,9 +234,11 @@ def _load_cache() -> bool:
         # volumineux et bloquerait les autres routes pendant plusieurs
         # dizaines de millisecondes.
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-    except Exception as error:  # cache corrompu : on relancera l'analyse
+    except Exception as error:  # cache corrompu : la CLI doit le réécrire
         with _lock:
-            _state.update(status="error", error=str(error))
+            _state.update(
+                status=_ANALYSIS_REQUIRED, progress=0, error=str(error)
+            )
         return False
 
     with _lock:
@@ -238,70 +247,28 @@ def _load_cache() -> bool:
         # La source a pu changer pendant la lecture : ce cache n'est alors
         # plus celui de la vidéo active.
         if _video_path is None or _video_path.name != video_name:
+            _state.update(status=_ANALYSIS_REQUIRED, progress=0, error=None)
             return False
         # Cache inutilisable : autre source (même racine, autre extension) ou
         # réglages de perception modifiés depuis l'analyse (seuils de risque,
-        # modèle, géométrie). Dans les deux cas on réanalyse.
+        # modèle, géométrie).
         if not _timeline_matches_source(data) or (
             data.get("config_fingerprint") != analyzer.analysis_fingerprint()
         ):
-            _state.update(status="idle", progress=0, error=None)
+            _state.update(status=_ANALYSIS_REQUIRED, progress=0, error=None)
             return False
         _timeline = data
         _state.update(status="ready", progress=100, error=None)
         return True
 
 
-def _job(video_path: Path, cache_path: Path, generation: int) -> None:
-    global _timeline
-    try:
-        def progress(value: float) -> None:
-            # Une analyse remplacée ne doit pas écraser la progression de la
-            # nouvelle source.
-            with _lock:
-                if generation != _generation:
-                    return
-                _state.update(status="running", progress=int(value * 95))
-
-        # Le cache est propre à cette vidéo : l'écrire reste correct même si la
-        # source a changé entre-temps. Seule la timeline en mémoire est ignorée.
-        data = analyzer.analyze(video_path, cache_path, progress_cb=progress)
-        with _lock:
-            if generation != _generation:
-                return
-            _timeline = data
-            _state.update(status="ready", progress=100, error=None)
-    except Exception as error:
-        with _lock:
-            if generation == _generation:
-                _state.update(status="error", error=str(error))
-
-
-def _start() -> None:
-    global _generation
-    with _lock:
-        if _timeline is not None or _state["status"] in ("running", "downloading_model"):
-            return
-        if _video_path is None or _cache_path is None:
-            _state.update(status="error", error="Aucune vidéo disponible.")
-            return
-        _state.update(status="running", progress=0, error=None)
-        if not analyzer.DEFAULT_MODEL.exists():
-            _state.update(status="downloading_model", progress=0)
-        _generation += 1
-        threading.Thread(
-            target=_job,
-            args=(_video_path, _cache_path, _generation),
-            daemon=True,
-        ).start()
-
-
 def _ensure() -> None:
-    """Résout la source, charge son cache ou lance l'analyse manquante.
+    """Résout la source et charge son cache ; n'analyse jamais.
 
     Le verrou est acquis séparément par chaque étape, et non tenu sur
-    l'ensemble de l'appel : la résolution de la source, la lecture du cache
-    et le démarrage ne verrouillent pas les trois d'un seul tenant.
+    l'ensemble de l'appel : la résolution de la source et la lecture du cache
+    ne verrouillent pas les deux d'un seul tenant. Sans cache utilisable,
+    `_load_cache` laisse l'état sur `analysis_required`.
     """
     global _timeline
     _ensure_source()
@@ -312,9 +279,7 @@ def _ensure() -> None:
             if _timeline_is_current():
                 return
             _timeline = None
-    if _load_cache():
-        return
-    _start()
+    _load_cache()
 
 
 def _config_payload() -> dict[str, Any]:
@@ -329,12 +294,24 @@ def _config_payload() -> dict[str, Any]:
         }
 
 
-def _pending_payload() -> dict[str, Any]:
+def analysis_command(video: Path | None) -> str | None:
+    """Commande CLI qui produit le cache de `video`, ou None sans source."""
+    if video is None:
+        return None
+    return f'"{sys.executable}" -m backend.app.vision.cli "{video}"'
+
+
+def _analysis_payload() -> dict[str, Any]:
+    """Réponse quand aucun cache utilisable n'existe pour la source active."""
     with _lock:
+        video = _video_path
+        error = _state["error"]
         return {
-            "status": _state["status"],
-            "progress": _state["progress"],
-            "error": _state["error"],
+            "status": _ANALYSIS_REQUIRED,
+            "progress": 0,
+            "error": error,
+            "filename": video.name if video is not None else None,
+            "command": analysis_command(video),
         }
 
 
@@ -435,9 +412,14 @@ def vision_set_mode(
     _ensure_source()
     missing, timeline = _state_snapshot()
     if request.enabled and (missing is not None or timeline is None):
+        with _lock:
+            command = analysis_command(_video_path)
         raise HTTPException(
             status_code=409,
-            detail="Aucune analyse vidéo prête : impossible d'activer le mode vision.",
+            detail=(
+                "Aucune analyse vidéo prête : lancez la commande "
+                f"{command} puis réessayez."
+            ),
         )
     engine.enable_vision_mode(request.enabled)
     return {"vision_mode": engine.vision_mode}
@@ -454,20 +436,20 @@ def vision_sync(
     if missing is not None:
         return JSONResponse(status_code=404, content=_unavailable_payload())
     if timeline is None:
-        return JSONResponse(status_code=202, content=_pending_payload())
+        return JSONResponse(status_code=202, content=_analysis_payload())
 
     frames = timeline.get("frames") or []
     if not frames:
         return JSONResponse(
             status_code=202,
-            content={**_pending_payload(), "error": "Timeline vide."},
+            content={**_analysis_payload(), "error": "Timeline vide."},
         )
 
     frame = _nearest_frame(frames, request.t)
     if frame is None:
         return JSONResponse(
             status_code=202,
-            content={**_pending_payload(), "error": "Timeline vide."},
+            content={**_analysis_payload(), "error": "Timeline vide."},
         )
     engine.enable_vision_mode(True)
     applied = engine.apply_vision_frame(frame)
@@ -484,19 +466,23 @@ def vision_sync(
 
 @router.get("/vision/timeline")
 def vision_timeline():
-    """Timeline complète de la source active, ou 202 pendant l'analyse."""
+    """Timeline de la source active, ou 202 + commande CLI sans cache."""
     _ensure()
     missing, timeline = _state_snapshot()
     if missing is not None:
         return JSONResponse(status_code=404, content=_unavailable_payload())
     if timeline is None:
-        return JSONResponse(status_code=202, content=_pending_payload())
+        return JSONResponse(status_code=202, content=_analysis_payload())
     return timeline
 
 
 @router.post("/vision/analyze", response_model=None)
-def vision_reanalyze() -> dict[str, bool] | JSONResponse:
-    """Force une nouvelle analyse de la source active."""
+def vision_reanalyze() -> dict[str, Any] | JSONResponse:
+    """Invalide le cache de la source active et renvoie la commande CLI.
+
+    Le serveur n'analyse plus lui-même : supprimer le cache force la CLI à le
+    réécrire, et le frontend recharge dès qu'il existe.
+    """
     global _timeline
     _ensure_source()
     missing, _ = _state_snapshot()
@@ -506,6 +492,5 @@ def vision_reanalyze() -> dict[str, bool] | JSONResponse:
         _timeline = None
         if _cache_path is not None:
             _cache_path.unlink(missing_ok=True)
-        _state.update(status="idle", progress=0, error=None)
-    _start()
-    return {"started": True}
+        _state.update(status=_ANALYSIS_REQUIRED, progress=0, error=None)
+    return _analysis_payload()

@@ -104,8 +104,10 @@ Swagger UI: **http://localhost:8000/api/docs**
 
 Une vidéo sans cache est analysée dans un thread du serveur (environ cinq
 minutes pour une vidéo de trois minutes) et les autres routes répondent
-lentement pendant ce temps. Pour garder l'API réactive, analysez la vidéo
-dans un processus séparé : le cache écrit est celui que le serveur recharge.
+lentement pendant ce temps. Le serveur ne lance donc jamais l'analyse : sans
+cache, `/api/vision/timeline` répond `202 analysis_required` avec la commande
+à exécuter (le panneau dashcam l'affiche). Analysez la vidéo dans un processus
+séparé : le cache écrit est celui que le serveur recharge.
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.app.vision.cli media/nuit-f36634a83a.mp4
@@ -201,10 +203,10 @@ Virtual-Automotive-ECU-Lab/
 | GET | `/api/media/videos/{filename}` | Stream a video (HTTP Range) |
 | GET | `/api/vision/config` | Active video and model state |
 | POST | `/api/vision/config` | Select the active video |
-| GET | `/api/vision/timeline` | Analysis timeline (202 while running) |
+| GET | `/api/vision/timeline` | Analysis timeline (202 + CLI command when the cache is missing) |
 | POST | `/api/vision/sync` | Apply the frame at time `t` to the VCU/ADAS |
 | POST | `/api/vision/mode` | Enable/disable perception-driven driving |
-| POST | `/api/vision/analyze` | Force a new analysis of the active video |
+| POST | `/api/vision/analyze` | Drop the cached analysis and return the CLI command |
 | POST | `/api/simulation/start` | Start simulation |
 | POST | `/api/simulation/stop` | Stop simulation |
 | POST | `/api/simulation/pause` | Pause simulation |

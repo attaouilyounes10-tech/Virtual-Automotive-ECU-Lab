@@ -236,6 +236,13 @@ export default function DashcamPanel() {
           setLoadError(null)
           return
         }
+        if (pending.status === 'analysis_required') {
+          // Le serveur n'analyse plus lui-même : la commande CLI est affichée
+          // et le panneau recharge dès que le cache existe.
+          setStatus(pending)
+          timer = window.setTimeout(poll, 5000)
+          return
+        }
         if (response.status === 202 || !('frames' in data)) {
           setStatus(pending)
           timer = window.setTimeout(poll, 1500)
@@ -406,6 +413,7 @@ export default function DashcamPanel() {
   if (!timeline) {
     const failed = status?.status === 'error' || loadError
     const downloading = status?.status === 'downloading_model'
+    const analysisRequired = status?.status === 'analysis_required'
     const empty = config !== null && !config.video && config.videos.length === 0
     return (
       <section className="bg-gray-900 border border-gray-800 rounded-2xl p-5 space-y-3">
@@ -435,6 +443,23 @@ export default function DashcamPanel() {
                 vidéo ou importez une séquence dashcam.
               </p>
             </div>
+          </div>
+        ) : analysisRequired ? (
+          <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+            <p className="text-sm font-semibold text-amber-300">
+              Analyse vidéo requise
+            </p>
+            <p className="text-xs text-gray-400">
+              Aucune analyse en cache pour cette vidéo. Le serveur ne lance plus
+              YOLO : exécutez cette commande dans un terminal, le panneau se
+              rechargera ensuite automatiquement.
+            </p>
+            <code className="block break-all rounded-lg border border-gray-800 bg-gray-950 p-2 text-xs text-cyan-300">
+              {status?.command ?? 'python -m backend.app.vision.cli <vidéo>'}
+            </code>
+            {status?.error ? (
+              <p className="text-xs text-red-400">{status.error}</p>
+            ) : null}
           </div>
         ) : failed ? (
           <p className="text-sm text-red-400">
