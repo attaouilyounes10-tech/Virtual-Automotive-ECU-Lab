@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,7 @@ def reset_vision_state(monkeypatch):
     monkeypatch.setattr(vision, "_video_path", None)
     monkeypatch.setattr(vision, "_cache_path", None)
     monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_timeline_mtime", None)
     monkeypatch.setattr(vision, "_missing_source", None)
     monkeypatch.setattr(vision, "_state", {"status": "idle", "progress": 0, "error": None})
 
@@ -248,6 +250,42 @@ def test_cache_with_stale_config_fingerprint_is_rejected(
     assert vision._load_cache() is True
     assert vision._timeline is not None
     assert vision._state["status"] == "ready"
+
+
+def test_rewritten_cache_is_reloaded_without_restart(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    """La CLI peut réécrire le cache d'une vidéo déjà chargée.
+
+    Sans comparaison de mtime, le serveur servait indéfiniment la timeline
+    chargée au démarrage, même après une nouvelle analyse hors serveur.
+    """
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    fingerprint = analyzer.analysis_fingerprint()
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    monkeypatch.setattr(vision, "_timeline", None)
+
+    cache.write_text(
+        json.dumps({**timeline, "config_fingerprint": fingerprint}), encoding="utf-8"
+    )
+    first = client.get("/api/vision/timeline")
+    assert first.status_code == 200, first.text
+    assert [frame["risk"] for frame in first.json()["frames"]] == [2, 1]
+
+    updated = {
+        **timeline,
+        "config_fingerprint": fingerprint,
+        "frames": [_frame(0.0, 60.0, 12.0, 3), _frame(0.5, 61.0, 10.0, 3)],
+    }
+    time.sleep(0.05)  # mtime distincte : la CLI vient de réécrire le cache
+    cache.write_text(json.dumps(updated), encoding="utf-8")
+
+    second = client.get("/api/vision/timeline")
+    assert second.status_code == 200, second.text
+    assert [frame["risk"] for frame in second.json()["frames"]] == [3, 3]
 
 
 def test_enabling_vision_mode_requires_a_ready_timeline(

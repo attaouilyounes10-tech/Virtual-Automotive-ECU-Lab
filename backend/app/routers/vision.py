@@ -35,6 +35,9 @@ SOURCE_CONFIG_NAME = "vision_source.json"
 # documentent « appelant : `_lock` tenu » ne l'acquièrent jamais eux-mêmes.
 _lock = threading.Lock()
 _timeline: dict[str, Any] | None = None
+# mtime du cache dont `_timeline` est issue : la CLI peut réécrire le fichier
+# pendant que le serveur tourne.
+_timeline_mtime: float | None = None
 _video_path: Path | None = None
 _cache_path: Path | None = None
 _missing_source: str | None = None
@@ -90,10 +93,11 @@ def _clear_source(missing: str | None) -> None:
 
     L'appelant doit tenir `_lock` (`_ensure_source` est le seul appelant).
     """
-    global _video_path, _cache_path, _timeline, _missing_source
+    global _video_path, _cache_path, _timeline, _timeline_mtime, _missing_source
     _video_path = None
     _cache_path = None
     _timeline = None
+    _timeline_mtime = None
     _missing_source = missing
     _state.update(
         status="unavailable" if missing else "idle",
@@ -149,11 +153,12 @@ def _ensure_source() -> None:
 
 def _set_video(path: Path | None) -> None:
     """Change la source active et invalide la timeline en mémoire."""
-    global _video_path, _cache_path, _timeline, _missing_source
+    global _video_path, _cache_path, _timeline, _timeline_mtime, _missing_source
     with _lock:
         _video_path = path
         _cache_path = path.with_suffix(".analysis.json") if path is not None else None
         _timeline = None
+        _timeline_mtime = None
         _missing_source = None
         _state.update(status="idle", progress=0, error=None)
 
@@ -197,19 +202,33 @@ def _timeline_matches_source(data: Any) -> bool:
     return all(before <= after for before, after in zip(times, times[1:]))
 
 
+def _cache_mtime() -> float | None:
+    """mtime du cache actif, ou None s'il est absent/illisible."""
+    try:
+        return _cache_path.stat().st_mtime if _cache_path is not None else None
+    except OSError:
+        return None
+
+
 def _timeline_is_current() -> bool:
-    """La timeline décrit-elle la source active ? (appelant : `_lock` tenu)
+    """La timeline décrit-elle encore la source et son cache ? (`_lock` tenu)
 
     Contrôle O(1) pour le chemin chaud (`/vision/sync` plusieurs fois par
     seconde) : la validité complète — noms, types et tri des trames — n'est
     vérifiée qu'une fois, au chargement (`_timeline_matches_source`), puis la
     timeline reste immuable. Reparcourir toutes les trames à chaque appel
     coûtait O(n) sur les longues vidéos, verrou tenu.
+
+    La mtime est comparée à celle du fichier chargé : la CLI peut réécrire le
+    cache d'une vidéo déjà en mémoire, et le serveur doit alors le recharger
+    plutôt que de servir l'ancienne analyse.
     """
     if _timeline is None or _video_path is None:
         return False
     video = _timeline.get("video")
-    return isinstance(video, dict) and video.get("filename") == _video_path.name
+    if not isinstance(video, dict) or video.get("filename") != _video_path.name:
+        return False
+    return _cache_mtime() == _timeline_mtime
 
 
 def _load_cache() -> bool:
@@ -218,7 +237,7 @@ def _load_cache() -> bool:
     Chaque échec laisse `_state` sur `analysis_required` : aucun chemin ne
     démarre d'analyse, c'est la CLI qui produit le cache.
     """
-    global _timeline
+    global _timeline, _timeline_mtime
     with _lock:
         if _timeline is not None:
             return True
@@ -226,6 +245,9 @@ def _load_cache() -> bool:
             _state.update(status=_ANALYSIS_REQUIRED, progress=0, error=None)
             return False
         cache_path = _cache_path
+        # mtime avant lecture : si le fichier est réécrit entre-temps, la
+        # timeline chargée sera vue comme périmée et rechargée.
+        cache_mtime = _cache_mtime()
         video_name = _video_path.name if _video_path is not None else None
 
     assert cache_path is not None
@@ -258,6 +280,7 @@ def _load_cache() -> bool:
             _state.update(status=_ANALYSIS_REQUIRED, progress=0, error=None)
             return False
         _timeline = data
+        _timeline_mtime = cache_mtime
         _state.update(status="ready", progress=100, error=None)
         return True
 

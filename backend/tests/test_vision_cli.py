@@ -22,6 +22,7 @@ def reset_vision_state(monkeypatch):
     monkeypatch.setattr(vision, "_video_path", None)
     monkeypatch.setattr(vision, "_cache_path", None)
     monkeypatch.setattr(vision, "_timeline", None)
+    monkeypatch.setattr(vision, "_timeline_mtime", None)
     monkeypatch.setattr(vision, "_missing_source", None)
     monkeypatch.setattr(
         vision, "_state", {"status": "idle", "progress": 0, "error": None}

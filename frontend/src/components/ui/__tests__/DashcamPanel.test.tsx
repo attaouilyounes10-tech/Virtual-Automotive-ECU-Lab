@@ -62,3 +62,34 @@ describe('DashcamPanel — source supprimée', () => {
     expect(mocks.getTimeline).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('DashcamPanel — analyse hors serveur', () => {
+  it('affiche la commande CLI quand aucun cache n’existe', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline.mockResolvedValue({
+      status: 202,
+      data: {
+        status: 'analysis_required',
+        progress: 0,
+        error: null,
+        filename: 'clip.mp4',
+        command: 'python -m backend.app.vision.cli "clip.mp4"',
+      },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('Analyse vidéo requise')).toBeInTheDocument()
+    expect(
+      screen.getByText(/backend\.app\.vision\.cli/),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Analyse de la vidéo en cours/)).not.toBeInTheDocument()
+  })
+})
