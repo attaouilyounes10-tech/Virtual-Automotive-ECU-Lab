@@ -161,15 +161,19 @@ class Dashboard_Ecu:
                 active=True,
             )
         elif self.current_alert_level != 0:
-            self.current_alert_type = 0
-            self.current_alert_level = 0
-            self.publish_dashboard_alert(
-                alert_type=0,
-                alert_level=0,
-                message_id=0,
-                alert_value=0,
-                active=False,
-            )
+            self._publish_alert_clear()
+
+    def _publish_alert_clear(self) -> None:
+        """Publie la fin d'alerte et remet l'état d'alerte à zéro."""
+        self.current_alert_type = 0
+        self.current_alert_level = 0
+        self.publish_dashboard_alert(
+            alert_type=0,
+            alert_level=0,
+            message_id=0,
+            alert_value=0,
+            active=False,
+        )
 
     def _raise_alert(
         self,
@@ -274,15 +278,7 @@ class Dashboard_Ecu:
     def clear_alerts(self) -> None:
         """Efface toutes les alertes actives."""
         self.alert_history.clear()
-        self.current_alert_type = 0
-        self.current_alert_level = 0
-        self.publish_dashboard_alert(
-            alert_type=0,
-            alert_level=0,
-            message_id=0,
-            alert_value=0,
-            active=False,
-        )
+        self._publish_alert_clear()
 
     def set_callback(self, callback_func) -> None:
         """Définit une fonction de rappel personnalisée pour la réception."""

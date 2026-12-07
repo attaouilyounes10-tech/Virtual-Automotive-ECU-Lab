@@ -239,14 +239,12 @@ def _load_cache() -> bool:
         # plus celui de la vidéo active.
         if _video_path is None or _video_path.name != video_name:
             return False
-        if not _timeline_matches_source(data):
-            # Cache d'une autre source (même racine, autre extension) : on réanalyse.
-            _state.update(status="idle", progress=0, error=None)
-            return False
-        if data.get("config_fingerprint") != analyzer.analysis_fingerprint():
-            # Réglages de perception modifiés depuis l'analyse (seuils de
-            # risque, modèle, géométrie) : la timeline ne reflète plus la
-            # configuration courante, on réanalyse.
+        # Cache inutilisable : autre source (même racine, autre extension) ou
+        # réglages de perception modifiés depuis l'analyse (seuils de risque,
+        # modèle, géométrie). Dans les deux cas on réanalyse.
+        if not _timeline_matches_source(data) or (
+            data.get("config_fingerprint") != analyzer.analysis_fingerprint()
+        ):
             _state.update(status="idle", progress=0, error=None)
             return False
         _timeline = data

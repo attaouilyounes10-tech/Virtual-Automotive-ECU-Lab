@@ -46,11 +46,10 @@ class Diagnostic_Ecu:
         self.last_error_code = 0
         self.frames_observed = 0
         self.published_count = 0
-        self._last_publish_uptime = 0.0
-        # Publication déclenchée par l'activité du bus : l'interface pilote le
-        # bus par `/vision/sync` sans démarrer la boucle de simulation, donc
-        # `step()` n'est jamais appelé et 0x700 n'était jamais publié.
-        self._last_activity_publish_ts = 0.0
+        # Horloge unique de la cadence de supervision : `step()` et l'activité
+        # du bus (l'interface pilote le bus par `/vision/sync` sans démarrer la
+        # boucle de simulation) partagent le même rythme de publication.
+        self._last_publish_ts = float("-inf")
 
         self.subscriber = CANSubscriber(
             subscriber_id=f"Diagnostic_ECU_{ecus_id}",
@@ -75,22 +74,15 @@ class Diagnostic_Ecu:
     def _publish_if_due(self) -> None:
         """Publie SYSTEM_DIAGNOSTICS si le délai de supervision est écoulé."""
         now = time.monotonic()
-        if (
-            self.published_count
-            and (now - self._last_activity_publish_ts) < self.PUBLISH_INTERVAL_S
-        ):
+        if now - self._last_publish_ts < self.PUBLISH_INTERVAL_S:
             return
-        self._last_activity_publish_ts = now
+        self._last_publish_ts = now
         self.publish_system_diagnostics()
 
     def step(self, delta_time: float) -> None:
         """Avance l'horloge de supervision et publie 0x700 à cadence fixe."""
         self.uptime_s += max(0.0, delta_time)
-        if (
-            self.published_count == 0
-            or (self.uptime_s - self._last_publish_uptime) >= self.PUBLISH_INTERVAL_S
-        ):
-            self.publish_system_diagnostics()
+        self._publish_if_due()
 
     def publish_system_diagnostics(self) -> None:
         """Publie SYSTEM_DIAGNOSTICS (0x700) sur le bus."""
@@ -112,7 +104,6 @@ class Diagnostic_Ecu:
                 is_rtr=False,
             )
             self.can_bus.publish(frame)
-            self._last_publish_uptime = self.uptime_s
             self.published_count += 1
         except Exception as e:
             print(f"[Diagnostic_ECU_{self.ecus_id}] Erreur publication 0x700: {e}")
@@ -153,6 +144,5 @@ class Diagnostic_Ecu:
         self.last_error_code = 0
         self.frames_observed = 0
         self.published_count = 0
-        self._last_publish_uptime = 0.0
-        self._last_activity_publish_ts = 0.0
+        self._last_publish_ts = float("-inf")
         self.message_history.clear()
