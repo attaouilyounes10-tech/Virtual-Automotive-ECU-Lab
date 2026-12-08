@@ -162,4 +162,36 @@ describe('DashcamPanel — cache réécrit', () => {
     expect(mocks.getCacheState).toHaveBeenCalledTimes(1)
     expect(mocks.getTimeline).toHaveBeenCalledTimes(2)
   }, 15000)
+
+  it('retire la timeline quand le cache disparaît pendant la lecture', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline
+      .mockResolvedValueOnce({ status: 200, data: timeline(2, 1) })
+      .mockResolvedValue({
+        status: 202,
+        data: {
+          status: 'analysis_required',
+          error: null,
+          filename: 'clip.mp4',
+          command: 'python -m backend.app.vision.cli clip.mp4',
+        },
+      })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: null } })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('2 images analysées')).toBeInTheDocument()
+    expect(
+      await screen.findByText('Analyse vidéo requise', {}, { timeout: 8000 }),
+    ).toBeInTheDocument()
+    // La timeline du cache disparu ne doit plus rester affichée.
+    expect(screen.queryByText('2 images analysées')).not.toBeInTheDocument()
+  }, 15000)
 })

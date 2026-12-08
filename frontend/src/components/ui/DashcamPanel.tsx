@@ -257,13 +257,18 @@ export default function DashcamPanel() {
         }
         if (pending.status === 'analysis_required') {
           // Le serveur n'analyse plus lui-même : la commande CLI est affichée
-          // et le panneau recharge dès que le cache existe.
+          // et le panneau recharge dès que le cache existe. La timeline
+          // précédente doit disparaître, sinon elle reste affichée alors que
+          // le cache qui l'a produite n'existe plus.
           setStatus(pending)
+          setTimeline(null)
+          setFrame(null)
+          setPlaying(false)
           shownMtime = null
           timer = window.setTimeout(poll, 5000)
           return
         }
-        if (response.status === 202 || !('frames' in data)) {
+        if (!('frames' in data)) {
           setStatus(pending)
           timer = window.setTimeout(poll, 1500)
           return
