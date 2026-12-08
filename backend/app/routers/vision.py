@@ -533,7 +533,7 @@ def _analysis_progress() -> dict[str, Any] | None:
         return None
     if not 0.0 <= progress <= 1.0 or time.time() - updated > PROGRESS_TTL_S:
         return None
-    return {"progress": progress, "started": data.get("started")}
+    return {"progress": progress}
 
 
 @router.get("/vision/cache")

@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import collections
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -122,11 +121,10 @@ def cache_is_current(video: Path) -> bool:
 def progress_tracker(path: Path) -> Callable[[float], None]:
     """Publie l'avancement de l'analyse pour le panneau dashcam.
 
-    Fichier d'état lu par `/api/vision/cache` : il est écrit à chaque
-    pourcentage et supprimé à la fin de l'analyse. Un fichier trop ancien est
-    ignoré par le routeur (analyse interrompue).
+    Fichier lu par `/api/vision/cache` : écrit à chaque pourcentage, supprimé
+    à la fin de l'analyse, et ignoré par le routeur s'il est trop ancien
+    (analyse interrompue).
     """
-    started = time.time()
     last = -1
 
     def report(value: float) -> None:
@@ -137,9 +135,7 @@ def progress_tracker(path: Path) -> Callable[[float], None]:
         last = percent
         payload = {
             "progress": round(min(1.0, max(0.0, value)), 4),
-            "started": started,
             "updated": time.time(),
-            "pid": os.getpid(),
         }
         try:
             analyzer.write_cache_atomic(path, json.dumps(payload))
