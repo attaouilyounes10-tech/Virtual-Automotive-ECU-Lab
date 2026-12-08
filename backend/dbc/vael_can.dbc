@@ -57,7 +57,7 @@ BO_ 512 VEHICLE_STATUS: 8 VCU
  SG_ Throttle_Position_Pct : 44|8@1+ (0.5,0) [0|100] "%" VCU,ADAS_ECU,Dashboard_ECU
  SG_ Brake_Pressure_Bar : 52|12@1+ (0.01,0) [0|40.95] "bar" VCU,ADAS_ECU,Dashboard_ECU
 
-BO_ 513 BRAKE_COMMAND: 4 VCU
+BO_ 513 BRAKE_COMMAND: 4 ADAS_ECU
  SG_ Brake_Request : 0|1@1+ (1,0) [0|1] "" VCU,ADAS_ECU,Dashboard_ECU
  SG_ Brake_Force_N : 8|16@1+ (1,0) [0|65535] "N" VCU,ADAS_ECU,Dashboard_ECU
  SG_ Brake_Duration_ms : 24|8@1+ (1,0) [0|255] "ms" VCU,ADAS_ECU,Dashboard_ECU

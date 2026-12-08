@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 import sys
 import threading
@@ -38,6 +39,90 @@ logger = logging.getLogger(__name__)
 
 
 _model_lock = threading.Lock()
+
+# Étapes publiées avec la progression : la CLI les écrit dans son fichier
+# d'état et le panneau les traduit. « failed » est l'état terminal, publié
+# avec le motif d'échec.
+ANALYSIS_STAGES = ("model", "detect", "speed", "write")
+FAILED_STAGE = "failed"
+
+
+def video_identity(path: Path) -> dict[str, int] | None:
+    """Taille et mtime (ns) de la vidéo : ce que son nom seul ne dit pas.
+
+    Un fichier remplacé sous le même nom produirait sinon une timeline
+    périmée servie comme valide par le routeur vision.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return {"size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def cache_mismatch(data: Any, video_path: Path) -> str | None:
+    """Pourquoi ce cache ne décrit plus cette vidéo ? (None s'il est utilisable)
+
+    Le nom seul ne suffit pas : une vidéo remplacée sous le même nom ou un
+    cache écrit par un ancien format doivent mener à une réanalyse, avec un
+    motif distinct pour que l'interface puisse le dire à l'utilisateur.
+    """
+    if not isinstance(data, dict):
+        return "invalid"
+    video = data.get("video")
+    frames = data.get("frames")
+    if not isinstance(video, dict) or not isinstance(frames, list):
+        return "invalid"
+    if video.get("filename") != video_path.name or not isinstance(
+        video.get("url"), str
+    ):
+        return "source_changed"
+    identity = video_identity(video_path)
+    if identity is None:
+        return "source_changed"
+    if "size_bytes" not in video or "mtime_ns" not in video:
+        return "outdated"
+    if (video["size_bytes"], video["mtime_ns"]) != (
+        identity["size_bytes"],
+        identity["mtime_ns"],
+    ):
+        return "video_changed"
+    # Un seul parcours : un cache d'ancien format (sans validité de vitesse)
+    # est « outdated », une trame illisible est « invalid ». La recherche
+    # binaire de trame suppose aussi une timeline triée : un cache incohérent
+    # doit être réanalysé plutôt que servir une mauvaise image.
+    try:
+        times = []
+        for frame in frames:
+            if not isinstance(frame, dict) or "speed_valid" not in frame:
+                return "outdated"
+            times.append(float(frame["t"]))
+    except (KeyError, TypeError, ValueError):
+        return "invalid"
+    if any(before > after for before, after in zip(times, times[1:])):
+        return "invalid"
+    return None
+
+
+def progress_path_for(cache_path: Path) -> Path:
+    """Fichier d'état où la CLI publie sa progression pendant l'analyse."""
+    return cache_path.with_name(cache_path.name + ".progress")
+
+
+def write_cache_atomic(path: Path, payload: str) -> None:
+    """Écrit le cache via un temporaire renommé : jamais de fichier tronqué.
+
+    Une analyse dure plusieurs minutes ; l'interrompre (Ctrl-C, arrêt du
+    processus) ne doit pas laisser un JSON partiel que le serveur rejetterait
+    et qui obligerait à tout réanalyser.
+    """
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(payload, encoding="utf-8")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 # Constants (PROJECT_ROOT, DEFAULT_MODEL, ...) come from backend.app.vision.config.
 
@@ -91,6 +176,49 @@ def ensure_model(model_path: Path | None = None) -> Path:
     return model_path
 
 # Constants now come from backend.app.vision.config (env-overridable).
+
+# Réglages qui changent le contenu d'une timeline : un cache produit avec
+# d'autres valeurs (modèle, seuils de risque, géométrie) doit être réanalysé
+# au lieu d'être servi tel quel.
+_FINGERPRINT_KEYS = (
+    "YOLO_MODEL",
+    "MODEL_SHA1",
+    "IMGSZ",
+    "CONFIDENCE_THRESHOLD",
+    "NMS_THRESHOLD",
+    "TRACK_HISTORY",
+    "TRACK_HYSTERESIS",
+    "TRUCK_CAR_ASPECT_RATIO_MAX",
+    "TRUCK_CAR_RELATIVE_AREA_MAX",
+    "D_DANGER_M",
+    "D_SAFE_M",
+    "TTC_AEB_S",
+    "TTC_WARN_S",
+    "RISK_HYSTERESIS_M",
+    "RISK_HYSTERESIS_TTC_S",
+    "ANALYSIS_WIDTH",
+    "ANALYSIS_HEIGHT",
+    "DETECTION_FPS",
+    "FOCAL_PX",
+    "DASH_PERIOD_M",
+    "EGO_LANE_MIN_X",
+    "EGO_LANE_MAX_X",
+    "VEHICLE_CLASSES",
+    "REAL_WIDTH_M",
+)
+
+
+def analysis_fingerprint() -> str:
+    """Empreinte des réglages qui influencent le contenu de la timeline.
+
+    Stockée avec l'analyse puis comparée au chargement : modifier un seuil
+    (par exemple la distance d'urgence AEB) invalide les caches existants.
+    """
+    settings = {key: globals()[key] for key in _FINGERPRINT_KEYS}
+    payload = json.dumps(
+        settings, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
 def _iou(a: list[float], b: list[float]) -> float:
@@ -348,11 +476,23 @@ def _dash_sample(gray: np.ndarray) -> float:
     return float(np.mean(values)) if values else 0.0
 
 
-def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarray]:
+# Au-delà de cet écart à une fenêtre réellement mesurée, la vitesse affichée
+# n'est plus qu'une interpolation, ou l'extrapolation de repli.
+SPEED_VALID_MAX_GAP_S = 2.5
+
+
+def _speed_series(
+    signal: np.ndarray, fps: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Estimate speed from the dash period over sliding 8 s windows.
 
     Only periods >= 0.30 s are considered, which rejects the camera-vibration
     harmonic and keeps the 3 m + 10 m motorway pattern.
+
+    Returns (times, speeds, valid_times). `valid_times` ne contient que les
+    fenêtres qui ont réellement produit une mesure : `times` porte aussi la
+    valeur de repli quand il n'y en a aucune, pour que l'appelant puisse
+    signaler les trames qui ne font que l'afficher.
     """
     win = int(fps * 8)
     times: list[float] = []
@@ -384,14 +524,32 @@ def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarra
             speeds.append(speed)
 
     if not speeds:
-        return np.array([0.0]), np.array([90.0])
+        return np.array([0.0]), np.array([90.0]), np.array([], dtype=float)
 
     # Median smoothing over neighbouring windows.
     smoothed = []
     for index in range(len(speeds)):
         window = speeds[max(0, index - 2):index + 3]
         smoothed.append(float(np.median(window)))
-    return np.array(times), np.array(smoothed)
+    return np.array(times), np.array(smoothed), np.array(times)
+
+
+def _speed_is_valid(t: float, valid_times: np.ndarray) -> bool:
+    """La vitesse de cette trame vient-elle d'une fenêtre réellement mesurée ?
+
+    `np.interp` extrapole aux extrémités et comble les fenêtres manquantes :
+    sans ce contrôle, la valeur de repli serait présentée comme une mesure.
+    """
+    if len(valid_times) == 0:
+        return False
+    if t < valid_times[0] or t > valid_times[-1]:
+        return False
+    index = int(np.searchsorted(valid_times, t))
+    # `float()` : un scalaire NumPy produirait un `np.bool_`, que `json.dumps`
+    # refuse au moment d'écrire le cache.
+    before = float(valid_times[max(0, index - 1)])
+    after = float(valid_times[min(len(valid_times) - 1, index)])
+    return min(t - before, after - t) <= SPEED_VALID_MAX_GAP_S
 
 
 def _distance_m(detection: dict[str, Any]) -> float | None:
@@ -432,8 +590,14 @@ def analyze(
     output_path: Path | None = None,
     model_path: Path | None = None,
     progress_cb: Callable[[float], None] | None = None,
+    stage_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run the full perception pass and return a JSON-serialisable timeline."""
+    """Run the full perception pass and return a JSON-serialisable timeline.
+
+    `stage_cb` reçoit les étapes de `ANALYSIS_STAGES` : charger le modèle et
+    estimer la vitesse durent longtemps sans nouveau pourcentage, et l'appelant
+    doit pouvoir le dire à l'utilisateur.
+    """
     if model_path is None:
         model_path = _vision_config.DEFAULT_MODEL
     cap = cv2.VideoCapture(str(video_path))
@@ -445,7 +609,11 @@ def analyze(
     duration_s = frame_count / source_fps if frame_count else 0.0
     det_step = max(1, int(round(source_fps / DETECTION_FPS)))
 
+    if stage_cb:
+        stage_cb("model")
     detector = YoloDetector(ensure_model(model_path))
+    if stage_cb:
+        stage_cb("detect")
     tracker = IoUTracker()
     dash_signal: list[float] = []
     frames: list[dict[str, Any]] = []
@@ -475,7 +643,9 @@ def analyze(
 
     cap.release()
 
-    speed_t, speed_v = _speed_series(
+    if stage_cb:
+        stage_cb("speed")
+    speed_t, speed_v, speed_valid_t = _speed_series(
         np.array(dash_signal, dtype=np.float32), source_fps
     )
 
@@ -492,6 +662,7 @@ def analyze(
         speed = float(np.interp(frame["t"], speed_t, speed_v))
         speed = round(max(0.0, min(220.0, speed)), 1)
         frame["speed_kmh"] = speed
+        frame["speed_valid"] = _speed_is_valid(frame["t"], speed_valid_t)
         max_speed = max(max_speed, speed)
 
         lead = _select_lead(frame["detections"])
@@ -569,6 +740,7 @@ def analyze(
         frame["aeb"] = aeb
 
     result = {
+        "config_fingerprint": analysis_fingerprint(),
         "video": {
             "filename": video_path.name,
             "url": f"/api/media/videos/{quote(video_path.name)}",
@@ -577,6 +749,7 @@ def analyze(
             "duration_s": round(duration_s, 2),
             "source_fps": source_fps,
             "analysis_fps": round(source_fps / det_step, 2),
+            **(video_identity(video_path) or {}),
         },
         "model": f"yolov8{YOLO_MODEL}",
         "frames": frames,
@@ -591,8 +764,10 @@ def analyze(
     }
 
     if output_path is not None:
-        output_path.write_text(
-            json.dumps(result, separators=(",", ":")), encoding="utf-8"
+        if stage_cb:
+            stage_cb("write")
+        write_cache_atomic(
+            output_path, json.dumps(result, separators=(",", ":"))
         )
     if progress_cb:
         progress_cb(1.0)

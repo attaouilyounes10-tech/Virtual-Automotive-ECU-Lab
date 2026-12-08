@@ -135,6 +135,9 @@ class SimulationEngine:
         # vidéo, la boucle ne fait que republier l'état appliqué.
         self.vision_mode = False
         self._vision_frame: Optional[Dict[str, Any]] = None
+        # Dernière vitesse réellement mesurée : une image dont `speed_valid`
+        # est faux ne doit pas la remplacer aux yeux du VCU.
+        self._last_valid_speed_kmh: Optional[float] = None
         self._pre_vision_config: Optional[Dict[str, Any]] = None
 
         # Données de simulation (état instantané)
@@ -315,6 +318,7 @@ class SimulationEngine:
 
             self.vision_mode = False
             self._vision_frame = None
+            self._last_valid_speed_kmh = None
             self.adas.clear_vision_state()
             if self._pre_vision_config is not None:
                 self.config.update(self._pre_vision_config)
@@ -322,12 +326,18 @@ class SimulationEngine:
             self.vcu.reset_controller()
             self.vcu.target_speed_kmh = self.config['target_speed_kmh']
             self._apply_scenario_to_ecus()
+            # Sans tick de simulation (serveur à l'arrêt), la télémétrie
+            # continuerait sinon d'afficher le FCW et la distance de la
+            # dernière trame vidéo alors que l'ADAS les a effacés.
+            self._sync_vehicle_state_from_ecus()
             self._last_effective_throttle = 0.0
             self.vehicle_state['target_speed_kmh'] = self.config['target_speed_kmh']
             self.vehicle_state['driver_throttle_pct'] = self.config['throttle_position_pct']
             self.vehicle_state['throttle_position_pct'] = 0.0
             self.vehicle_state['effective_throttle_pct'] = 0.0
             self.vehicle_state['vision_mode'] = False
+            self.vehicle_state['speed_valid'] = True
+            self.vehicle_state['speed_held'] = False
 
     def _enter_vision_mode_locked(self) -> None:
         """Entre en mode vision en mémorisant la configuration physique."""
@@ -346,10 +356,26 @@ class SimulationEngine:
             self._enter_vision_mode_locked()
 
             t = max(0.0, float(frame.get('t', 0.0)))
-            speed = max(0.0, min(300.0, float(frame.get('speed_kmh', 0.0))))
+            measured = max(0.0, min(300.0, float(frame.get('speed_kmh', 0.0))))
+            # Champ absent = cache écrit avant le contrôle de validité : on le
+            # croit, pour ne pas bloquer une analyse qui n'a pas ce défaut.
+            speed_valid = frame.get('speed_valid') is not False
+            speed_held = False
+            if speed_valid:
+                self._last_valid_speed_kmh = measured
+                speed = measured
+            elif self._last_valid_speed_kmh is not None:
+                # Une interpolation (ou le repli à 90 km/h) ne pilote pas le
+                # VCU : on conserve la dernière mesure connue.
+                speed = self._last_valid_speed_kmh
+                speed_held = True
+            else:
+                # Aucune mesure depuis l'activation : on ne peut que reprendre
+                # l'image, en la signalant comme non valide.
+                speed = measured
             previous = self._vision_frame
             acceleration = 0.0
-            if previous is not None and t > float(previous['t']):
+            if not speed_held and previous is not None and t > float(previous['t']):
                 acceleration = (speed - float(previous['speed_kmh'])) / (
                     t - float(previous['t'])
                 )
@@ -360,6 +386,8 @@ class SimulationEngine:
             payload: Dict[str, Any] = {
                 't': t,
                 'speed_kmh': round(speed, 1),
+                'speed_valid': speed_valid,
+                'speed_held': speed_held,
                 'acceleration_mps2': round(acceleration, 2),
                 'lead_distance_m': float(distance) if distance is not None else None,
                 'relative_speed_mps': float(frame.get('relative_speed_mps', 0.0)),
@@ -374,6 +402,8 @@ class SimulationEngine:
             self.vehicle_state['target_speed_kmh'] = self.vcu.target_speed_kmh
             self.vehicle_state['vision_mode'] = True
             self.vehicle_state['vision_t'] = payload['t']
+            self.vehicle_state['speed_valid'] = speed_valid
+            self.vehicle_state['speed_held'] = speed_held
             return payload
 
     def _apply_vision_to_ecus(self) -> None:

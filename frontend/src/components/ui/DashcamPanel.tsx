@@ -1,16 +1,43 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Car, Gauge, Loader2, Play, Ruler, Timer, Upload, Video } from 'lucide-react'
 import { mediaService } from '../../services/mediaService'
 import { visionService } from '../../services/visionService'
 import { useVideoSource } from '../../contexts/VideoSourceContext'
 import { detectionColor } from '../../utils/risk'
-import { nearestFrame } from '../../utils/vision'
+import { episodeSeekTime, nearestFrame, riskEpisodes } from '../../utils/vision'
+import type { RiskEpisode } from '../../utils/vision'
 import type {
+  VisionAnalysisProgress,
+  VisionAnalysisReason,
+  VisionAnalysisStage,
   VisionConfig,
   VisionFrame,
   VisionStatus,
   VisionTimeline,
 } from '../../types/vision'
+
+// Pourquoi le panneau réclame une analyse : absence de cache ou cache présent
+// mais inutilisable (ancien format, vidéo remplacée, réglages changés…).
+const ANALYSIS_REASONS: Record<VisionAnalysisReason, string> = {
+  missing: 'Aucune analyse en cache pour cette vidéo.',
+  outdated:
+    "Le cache de cette vidéo a été écrit par un ancien format d'analyse : il ne permet plus de vérifier qu'il décrit bien le fichier.",
+  video_changed:
+    'La vidéo a changé depuis son analyse (taille ou date de modification) : le cache décrit d’autres images.',
+  source_changed: 'Le cache présent décrit une autre vidéo.',
+  config_changed:
+    'Les réglages de perception ont changé depuis la dernière analyse : le cache ne correspond plus au modèle actuel.',
+  invalid: 'Le cache de cette vidéo est incohérent (trames illisibles ou non triées).',
+  unreadable: 'Le cache de cette vidéo est illisible (fichier tronqué ou JSON invalide).',
+}
+
+// Étape en cours de l'analyse hors serveur, telle que la CLI la publie.
+const ANALYSIS_STAGE_LABELS: Record<VisionAnalysisStage, string> = {
+  model: 'Préparation du modèle',
+  detect: 'Détection des véhicules',
+  speed: 'Estimation de la vitesse',
+  write: 'Écriture du cache',
+}
 
 const RISK_LEVELS = [
   {
@@ -37,6 +64,10 @@ const RISK_LEVELS = [
 
 function formatValue(value: number | null | undefined, digits = 1): string {
   return value === null || value === undefined ? '—' : value.toFixed(digits)
+}
+
+function formatSeconds(value: number): string {
+  return `${value.toFixed(1).replace('.', ',')} s`
 }
 
 // Rend la main à la physique : le backend cesse d'appliquer la dernière image.
@@ -155,8 +186,17 @@ export default function DashcamPanel() {
   const [timeline, setTimeline] = useState<VisionTimeline | null>(null)
   const [status, setStatus] = useState<VisionStatus | null>(null)
   const [frame, setFrame] = useState<VisionFrame | null>(null)
+  // Vitesse réellement appliquée au VCU par `/vision/sync`, rangée avec la
+  // timeline qui l'a produite : changer de source ou recharger l'analyse
+  // invalide la valeur sans avoir à la remettre à zéro partout.
+  const [appliedSpeed, setAppliedSpeed] = useState<{
+    speed_kmh: number
+    speed_held: boolean
+    timeline: VisionTimeline
+  } | null>(null)
   const [config, setConfig] = useState<VisionConfig | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [analysis, setAnalysis] = useState<VisionAnalysisProgress | null>(null)
   const [sourceUnavailable, setSourceUnavailable] = useState<{ filename: string } | null>(null)
   const [uploading, setUploading] = useState(false)
   const [playing, setPlaying] = useState(false)
@@ -195,7 +235,7 @@ export default function DashcamPanel() {
     setFrame(null)
     setPlaying(false)
     setAutoplayBlocked(false)
-    setStatus({ status: 'running', progress: 0, error: null })
+    setStatus(null)
     lastSync.current = -1
     setRefreshKey((value) => value + 1)
     void refreshConfig()
@@ -218,8 +258,52 @@ export default function DashcamPanel() {
   useEffect(() => {
     let cancelled = false
     let timer: number | undefined
+    // mtime du cache qui a produit la timeline affichée : une valeur
+    // différente signifie que la CLI l'a réécrit pendant la lecture.
+    let shownMtime: number | null = null
+    // mtime vu à l'entrée en `analysis_required` : un cache périmé existe
+    // déjà, il ne faut donc recharger que lorsque la CLI en écrit un autre.
+    let waitingMtime: number | null | undefined
 
-    const poll = async () => {
+    async function watch() {
+      if (cancelled) return
+      try {
+        const { data } = await visionService.getCacheState()
+        if (cancelled) return
+        if (data.mtime !== shownMtime) {
+          // Réanalyse hors serveur : la timeline affichée est périmée.
+          void poll()
+          return
+        }
+        timer = window.setTimeout(watch, 5000)
+      } catch {
+        if (!cancelled) timer = window.setTimeout(watch, 8000)
+      }
+    }
+
+    // Sans analyse utilisable, la commande CLI est affichée pendant des
+    // minutes : on sonde sa progression et on recharge dès qu'un cache neuf
+    // apparaît, plutôt que d'attendre la timeline suivante.
+    async function probeAnalysis() {
+      if (cancelled) return
+      try {
+        const { data } = await visionService.getCacheState()
+        if (cancelled) return
+        setAnalysis(data.analysis ?? null)
+        if (waitingMtime === undefined) {
+          waitingMtime = data.mtime
+        } else if (data.mtime !== waitingMtime) {
+          waitingMtime = undefined
+          await poll()
+          return
+        }
+      } catch {
+        // Sonde injoignable : on réessaiera, la commande reste affichée.
+      }
+      if (!cancelled) timer = window.setTimeout(probeAnalysis, 2000)
+    }
+
+    async function poll() {
       try {
         const response = await visionService.getTimeline()
         if (cancelled) return
@@ -234,18 +318,37 @@ export default function DashcamPanel() {
           setFrame(null)
           setPlaying(false)
           setLoadError(null)
+          setAnalysis(null)
           return
         }
-        if (response.status === 202 || !('frames' in data)) {
+        if (pending.status === 'analysis_required') {
+          // Le serveur n'analyse plus lui-même : la commande CLI est affichée
+          // et le panneau recharge dès que le cache existe. La timeline
+          // précédente doit disparaître, sinon elle reste affichée alors que
+          // le cache qui l'a produite n'existe plus.
+          setStatus(pending)
+          setTimeline(null)
+          setFrame(null)
+          setPlaying(false)
+          shownMtime = null
+          waitingMtime = undefined
+          timer = window.setTimeout(probeAnalysis, 2000)
+          return
+        }
+        if (!('frames' in data)) {
           setStatus(pending)
           timer = window.setTimeout(poll, 1500)
           return
         }
-        setTimeline(data as VisionTimeline)
-        setStatus({ status: 'ready', progress: 100, error: null })
+        const next = data as VisionTimeline
+        setTimeline(next)
+        shownMtime = next.cache_mtime ?? null
+        setStatus({ status: 'ready', error: null })
+        setAnalysis(null)
         setLoadError(null)
         retriedVideoError.current = false
         void refreshConfig()
+        timer = window.setTimeout(watch, 5000)
       } catch {
         if (cancelled) return
         setLoadError("Impossible de charger l'analyse vision.")
@@ -253,7 +356,7 @@ export default function DashcamPanel() {
       }
     }
 
-    poll()
+    void poll()
     return () => {
       cancelled = true
       if (timer) window.clearTimeout(timer)
@@ -279,9 +382,38 @@ export default function DashcamPanel() {
       const current = video.currentTime
       if (!force && Math.abs(current - lastSync.current) < 0.12) return
       lastSync.current = current
-      visionService.sync(current).catch(() => undefined)
+      visionService
+        .sync(current)
+        .then(({ data }) => {
+          if (typeof data?.speed_kmh !== 'number') return
+          setAppliedSpeed({
+            speed_kmh: data.speed_kmh,
+            speed_held: data.speed_held === true,
+            timeline,
+          })
+        })
+        .catch(() => undefined)
     },
     [timeline],
+  )
+
+  // Index des épisodes de risque, calculé depuis la timeline déjà chargée :
+  // aucun cache à régénérer, et il suit une réanalyse à chaud.
+  const episodes = useMemo(
+    () => (timeline ? riskEpisodes(timeline.frames) : []),
+    [timeline],
+  )
+
+  // Saut direct au freinage, un peu avant le premier AEB de l'épisode.
+  const jumpToEpisode = useCallback(
+    (episode: RiskEpisode) => {
+      const video = videoRef.current
+      if (!video) return
+      video.currentTime = episodeSeekTime(episode)
+      lastSync.current = -1
+      syncBackend(true)
+    },
+    [syncBackend],
   )
 
   useEffect(() => {
@@ -348,7 +480,7 @@ export default function DashcamPanel() {
     // Pendant la nouvelle analyse, la physique reprend la main plutôt que de
     // rejouer en boucle la dernière image de l'ancienne source.
     releaseVisionMode()
-    setStatus({ status: 'running', progress: 0, error: null })
+    setStatus(null)
     try {
       const response = await visionService.setSource(filename)
       setConfig(response.data)
@@ -356,7 +488,7 @@ export default function DashcamPanel() {
       setRefreshKey((value) => value + 1)
     } catch {
       setLoadError('Impossible de sélectionner cette vidéo.')
-      setStatus({ status: 'error', progress: 0, error: null })
+      setStatus({ status: 'error', error: null })
       void refreshConfig()
     }
   }, [refreshConfig])
@@ -405,7 +537,7 @@ export default function DashcamPanel() {
 
   if (!timeline) {
     const failed = status?.status === 'error' || loadError
-    const downloading = status?.status === 'downloading_model'
+    const analysisRequired = status?.status === 'analysis_required'
     const empty = config !== null && !config.video && config.videos.length === 0
     return (
       <section className="bg-gray-900 border border-gray-800 rounded-2xl p-5 space-y-3">
@@ -436,6 +568,54 @@ export default function DashcamPanel() {
               </p>
             </div>
           </div>
+        ) : analysisRequired ? (
+          <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+            <p className="text-sm font-semibold text-amber-300">
+              Analyse vidéo requise
+            </p>
+            <p className="text-xs text-gray-400">
+              {ANALYSIS_REASONS[status?.reason ?? 'missing']} Le serveur ne lance
+              plus YOLO : exécutez cette commande dans un terminal, le panneau se
+              rechargera ensuite automatiquement.
+            </p>
+            {analysis?.error ? (
+              <div
+                role="alert"
+                className="space-y-1 rounded-lg border border-red-500/30 bg-red-500/10 p-2"
+              >
+                <p className="text-xs font-semibold text-red-300">
+                  L'analyse a échoué
+                </p>
+                <p className="break-words text-xs text-red-200/90">{analysis.error}</p>
+                <p className="text-[11px] text-gray-400">
+                  Corrigez la cause puis relancez la commande ci-dessous.
+                </p>
+              </div>
+            ) : analysis ? (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-gray-300">
+                    Analyse en cours… {Math.round(analysis.progress * 100)} %
+                  </span>
+                  <span className="text-gray-500">
+                    {ANALYSIS_STAGE_LABELS[analysis.stage ?? 'model']}
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-gray-800">
+                  <div
+                    className="h-full bg-gradient-to-r from-primary to-cyan-400 transition-all"
+                    style={{ width: `${Math.round(analysis.progress * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+            <code className="block break-all rounded-lg border border-gray-800 bg-gray-950 p-2 text-xs text-cyan-300">
+              {status?.command ?? 'python -m backend.app.vision.cli <vidéo>'}
+            </code>
+            {status?.error ? (
+              <p className="text-xs text-red-400">{status.error}</p>
+            ) : null}
+          </div>
         ) : failed ? (
           <p className="text-sm text-red-400">
             {loadError ?? status?.error ?? 'Analyse vidéo indisponible.'}
@@ -445,22 +625,7 @@ export default function DashcamPanel() {
             Aucune vidéo chargée, importez une séquence dashcam.
           </p>
         ) : (
-          <>
-            <p className="text-sm text-gray-400">
-              {downloading
-                ? 'Téléchargement du modèle YOLOv8n…'
-                : `Analyse de la vidéo en cours… ${status?.progress ?? 0}%`}
-            </p>
-            <div className="h-2 bg-gray-800 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-primary to-cyan-400 transition-all"
-                style={{ width: `${downloading ? 5 : status?.progress ?? 0}%` }}
-              />
-            </div>
-            <p className="text-xs text-gray-500">
-              Détection YOLOv8n et suivi des véhicules. La première analyse prend environ une minute.
-            </p>
-          </>
+          <p className="text-sm text-gray-400">Chargement de l'analyse vidéo…</p>
         )}
       </section>
     )
@@ -468,7 +633,18 @@ export default function DashcamPanel() {
 
   const lead = frame?.lead ?? null
   const risk = RISK_LEVELS[frame?.risk ?? 0] ?? RISK_LEVELS[0]
+  // Le VCU suit la vitesse appliquée, pas celle de la trame : on affiche la
+  // même valeur que lui, avec la mention « maintenue » quand elle vient d'une
+  // mesure antérieure.
+  const applied = appliedSpeed?.timeline === timeline ? appliedSpeed : null
+  const shownSpeed = applied?.speed_kmh ?? frame?.speed_kmh
+  const speedHeld = applied?.speed_held === true
   const detectionCount = frame?.detections.length ?? 0
+  // Seuls les freinages méritent un saut ; les alertes sans AEB sont comptées.
+  const brakingEpisodes = episodes.filter(
+    (episode) => episode.first_aeb_t !== null,
+  )
+  const alertCount = episodes.length - brakingEpisodes.length
 
   return (
     <section className="bg-gray-900 border border-gray-800 rounded-2xl p-4 md:p-5 space-y-4">
@@ -607,11 +783,16 @@ export default function DashcamPanel() {
           <div className="absolute top-3 left-3 pointer-events-none">
             <div className="bg-black/65 backdrop-blur rounded-lg px-2.5 py-1.5 border border-white/10">
               <p className="text-[9px] uppercase tracking-wider text-gray-400">
-                Vitesse estimée
+                Vitesse appliquée
               </p>
               <p className="text-lg font-bold text-white leading-none">
-                {formatValue(frame?.speed_kmh)}{' '}
+                {formatValue(shownSpeed)}{' '}
                 <span className="text-xs font-normal text-gray-400">km/h</span>
+                {speedHeld && (
+                  <span className="ml-1 text-[9px] font-semibold uppercase tracking-wider text-amber-300">
+                    maintenue
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -651,8 +832,8 @@ export default function DashcamPanel() {
           <div className="grid grid-cols-2 gap-3">
             <Metric
               icon={Gauge}
-              label="Vitesse"
-              value={formatValue(frame?.speed_kmh)}
+              label={speedHeld ? 'Vitesse maintenue' : 'Vitesse'}
+              value={formatValue(shownSpeed)}
               unit="km/h"
             />
             <Metric
@@ -674,6 +855,14 @@ export default function DashcamPanel() {
               unit=""
             />
           </div>
+
+          {frame?.speed_valid === false && (
+            <p className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+              Vitesse estimée peu fiable : bandes de voie non mesurées à cet
+              instant.
+            </p>
+          )}
 
           <div className={`rounded-xl border p-3 ${risk.bg}`}>
             <div className="flex items-center justify-between">
@@ -701,6 +890,35 @@ export default function DashcamPanel() {
           </p>
         </div>
       </div>
+
+      {episodes.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[10px] uppercase tracking-wider text-gray-500">
+            Événements
+          </span>
+          {brakingEpisodes.map((episode, index) => (
+            <button
+              key={`${episode.t_start}-${index}`}
+              type="button"
+              onClick={() => jumpToEpisode(episode)}
+              className="rounded-lg border border-red-500/40 bg-red-500/15 px-2 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/25"
+              title={`Freinage de ${formatSeconds(episode.t_start)} à ${formatSeconds(
+                episode.t_end,
+              )}`}
+            >
+              {formatSeconds(episode.t_start)} · freinage
+            </button>
+          ))}
+          {alertCount > 0 && (
+            <span
+              className="rounded-lg border border-gray-700 bg-gray-800/40 px-2 py-1 text-[11px] text-gray-400"
+              title="Alertes de collision sans freinage"
+            >
+              + {alertCount} alerte{alertCount > 1 ? 's' : ''}
+            </span>
+          )}
+        </div>
+      )}
     </section>
   )
 }

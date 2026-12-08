@@ -1,5 +1,6 @@
 import axios from 'axios'
 import type {
+  VisionCacheState,
   VisionConfig,
   VisionStatus,
   VisionSyncResult,
@@ -14,6 +15,7 @@ const client = axios.create({
 
 export const visionService = {
   getTimeline: () => client.get<VisionTimeline | VisionStatus>('/vision/timeline'),
+  getCacheState: () => client.get<VisionCacheState>('/vision/cache'),
   getConfig: () => client.get<VisionConfig>('/vision/config'),
   setSource: (videoFilename: string) =>
     client.post<VisionConfig>('/vision/config', { video_filename: videoFilename }),
