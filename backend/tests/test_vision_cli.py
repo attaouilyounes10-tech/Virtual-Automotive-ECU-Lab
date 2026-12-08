@@ -8,6 +8,7 @@ l'endroit et au format que le routeur vision recharge.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -115,6 +116,99 @@ def test_cli_publishes_its_progress_while_analyzing(
     assert seen == [0.4, 0.4]
     # À la fin, plus de fichier d'état : le panneau ne garde pas une barre figée.
     assert not analyzer.progress_path_for(cli.cache_path_for(video)).exists()
+
+
+def test_cli_publishes_the_current_stage(tmp_path: Path, monkeypatch) -> None:
+    """L'étape change sans attendre un nouveau pourcentage."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    seen: list[tuple[str, float]] = []
+
+    def fake_analyze(
+        video_path: Path,
+        output_path: Path | None = None,
+        progress_cb=None,
+        stage_cb=None,
+        **kwargs,
+    ) -> dict:
+        assert output_path is not None
+        assert progress_cb is not None and stage_cb is not None
+        progress_path = analyzer.progress_path_for(output_path)
+        for stage, value in (
+            ("model", 0.0),
+            ("detect", 0.3),
+            ("speed", 0.95),
+            ("write", 1.0),
+        ):
+            stage_cb(stage)
+            progress_cb(value)
+            payload = json.loads(progress_path.read_text(encoding="utf-8"))
+            seen.append((payload["stage"], payload["progress"]))
+        timeline = _fake_timeline(video_path)
+        output_path.write_text(json.dumps(timeline), encoding="utf-8")
+        return timeline
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+
+    assert cli.main([str(video), "--quiet"]) == 0
+    assert seen == [
+        ("model", 0.0),
+        ("detect", 0.3),
+        ("speed", 0.95),
+        ("write", 1.0),
+    ]
+
+
+def test_progress_heartbeat_rewrites_without_a_new_percentage(
+    tmp_path: Path,
+) -> None:
+    """Le battement rafraîchit `updated` même quand le pourcentage ne bouge pas."""
+    path = tmp_path / "clip.analysis.json.progress"
+    ticks = iter([100.0, 130.0])
+    publisher = cli.ProgressPublisher(path, now=lambda: next(ticks))
+
+    publisher.report(0.5)
+    first = json.loads(path.read_text(encoding="utf-8"))
+    publisher.heartbeat()
+    second = json.loads(path.read_text(encoding="utf-8"))
+
+    assert (first["progress"], first["updated"]) == (0.5, 100.0)
+    # Même pourcentage, fichier tout neuf : la sonde ne le voit pas périmer.
+    assert (second["progress"], second["updated"]) == (0.5, 130.0)
+
+
+def test_progress_publisher_beats_by_itself(tmp_path: Path, monkeypatch) -> None:
+    """Le battement tourne dans son propre thread, sans appel de `report`."""
+    publisher = cli.ProgressPublisher(tmp_path / "clip.progress", interval=0.01)
+    beats: list[int] = []
+    monkeypatch.setattr(publisher, "heartbeat", lambda: beats.append(1))
+
+    publisher.start()
+    time.sleep(0.05)
+    publisher.close()
+
+    assert beats
+
+
+def test_cli_publishes_why_the_analysis_failed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Un échec laisse un motif lisible au lieu d'un état qui disparaît."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+
+    def fake_analyze(*args, **kwargs) -> dict:
+        raise RuntimeError("Modèle ONNX introuvable: models/yolov8n.onnx")
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+    progress_path = analyzer.progress_path_for(cli.cache_path_for(video))
+
+    assert cli.main([str(video), "--quiet"]) == 1
+
+    payload = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert payload["stage"] == "failed"
+    assert payload["error"] == "Modèle ONNX introuvable: models/yolov8n.onnx"
+    assert "Échec de l'analyse" in capsys.readouterr().err
 
 
 def test_all_reanalyzes_only_the_caches_that_do_not_match(

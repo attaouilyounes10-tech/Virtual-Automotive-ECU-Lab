@@ -51,10 +51,20 @@ export interface VisionTimeline {
   cache_mtime?: number | null
 }
 
+// Étapes publiées par la CLI ; « failed » porte le motif d'échec.
+export type VisionAnalysisStage = 'model' | 'detect' | 'speed' | 'write' | 'failed'
+
+export interface VisionAnalysisProgress {
+  progress: number
+  stage?: VisionAnalysisStage | null
+  error?: string | null
+}
+
 export interface VisionCacheState {
   mtime: number | null
-  // Présent uniquement pendant une analyse CLI sur la source active.
-  analysis?: { progress: number } | null
+  // Présent uniquement pendant une analyse CLI sur la source active, ou
+  // pendant quelques minutes après son échec.
+  analysis?: VisionAnalysisProgress | null
 }
 
 export type VisionAnalysisStatus =

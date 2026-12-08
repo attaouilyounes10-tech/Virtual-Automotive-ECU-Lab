@@ -6,7 +6,9 @@ import { useVideoSource } from '../../contexts/VideoSourceContext'
 import { detectionColor } from '../../utils/risk'
 import { nearestFrame } from '../../utils/vision'
 import type {
+  VisionAnalysisProgress,
   VisionAnalysisReason,
+  VisionAnalysisStage,
   VisionConfig,
   VisionFrame,
   VisionStatus,
@@ -26,6 +28,15 @@ const ANALYSIS_REASONS: Record<VisionAnalysisReason, string> = {
     'Les réglages de perception ont changé depuis la dernière analyse : le cache ne correspond plus au modèle actuel.',
   invalid: 'Le cache de cette vidéo est incohérent (trames illisibles ou non triées).',
   unreadable: 'Le cache de cette vidéo est illisible (fichier tronqué ou JSON invalide).',
+}
+
+// Étape en cours de l'analyse hors serveur, telle que la CLI la publie.
+const ANALYSIS_STAGE_LABELS: Record<VisionAnalysisStage, string> = {
+  model: 'Préparation du modèle',
+  detect: 'Détection des véhicules',
+  speed: 'Estimation de la vitesse',
+  write: 'Écriture du cache',
+  failed: 'Analyse interrompue',
 }
 
 const RISK_LEVELS = [
@@ -173,7 +184,7 @@ export default function DashcamPanel() {
   const [frame, setFrame] = useState<VisionFrame | null>(null)
   const [config, setConfig] = useState<VisionConfig | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [analysisProgress, setAnalysisProgress] = useState<number | null>(null)
+  const [analysis, setAnalysis] = useState<VisionAnalysisProgress | null>(null)
   const [sourceUnavailable, setSourceUnavailable] = useState<{ filename: string } | null>(null)
   const [uploading, setUploading] = useState(false)
   const [playing, setPlaying] = useState(false)
@@ -266,7 +277,7 @@ export default function DashcamPanel() {
       try {
         const { data } = await visionService.getCacheState()
         if (cancelled) return
-        setAnalysisProgress(data.analysis?.progress ?? null)
+        setAnalysis(data.analysis ?? null)
         if (waitingMtime === undefined) {
           waitingMtime = data.mtime
         } else if (data.mtime !== waitingMtime) {
@@ -295,7 +306,7 @@ export default function DashcamPanel() {
           setFrame(null)
           setPlaying(false)
           setLoadError(null)
-          setAnalysisProgress(null)
+          setAnalysis(null)
           return
         }
         if (pending.status === 'analysis_required') {
@@ -321,7 +332,7 @@ export default function DashcamPanel() {
         setTimeline(next)
         shownMtime = next.cache_mtime ?? null
         setStatus({ status: 'ready', error: null })
-        setAnalysisProgress(null)
+        setAnalysis(null)
         setLoadError(null)
         retriedVideoError.current = false
         void refreshConfig()
@@ -526,15 +537,33 @@ export default function DashcamPanel() {
               plus YOLO : exécutez cette commande dans un terminal, le panneau se
               rechargera ensuite automatiquement.
             </p>
-            {analysisProgress !== null ? (
-              <div className="space-y-1">
-                <p className="text-xs text-gray-300">
-                  Analyse en cours… {Math.round(analysisProgress * 100)} %
+            {analysis?.error ? (
+              <div
+                role="alert"
+                className="space-y-1 rounded-lg border border-red-500/30 bg-red-500/10 p-2"
+              >
+                <p className="text-xs font-semibold text-red-300">
+                  L'analyse a échoué
                 </p>
+                <p className="break-words text-xs text-red-200/90">{analysis.error}</p>
+                <p className="text-[11px] text-gray-400">
+                  Corrigez la cause puis relancez la commande ci-dessous.
+                </p>
+              </div>
+            ) : analysis ? (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-gray-300">
+                    Analyse en cours… {Math.round(analysis.progress * 100)} %
+                  </span>
+                  <span className="text-gray-500">
+                    {ANALYSIS_STAGE_LABELS[analysis.stage ?? 'model']}
+                  </span>
+                </div>
                 <div className="h-1.5 overflow-hidden rounded-full bg-gray-800">
                   <div
                     className="h-full bg-gradient-to-r from-primary to-cyan-400 transition-all"
-                    style={{ width: `${Math.round(analysisProgress * 100)}%` }}
+                    style={{ width: `${Math.round(analysis.progress * 100)}%` }}
                   />
                 </div>
               </div>

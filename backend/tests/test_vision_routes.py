@@ -447,9 +447,11 @@ def test_cache_probe_reports_the_cli_progress(
 
     progress_file = analyzer.progress_path_for(cache)
     progress_file.write_text(
-        json.dumps({"progress": 0.42, "updated": time.time()}), encoding="utf-8"
+        json.dumps({"progress": 0.42, "updated": time.time(), "stage": "detect"}),
+        encoding="utf-8",
     )
-    assert client.get("/api/vision/cache").json()["analysis"]["progress"] == 0.42
+    analysis = client.get("/api/vision/cache").json()["analysis"]
+    assert analysis == {"progress": 0.42, "stage": "detect"}
 
     # Fichier laissé par une CLI interrompue : ignoré.
     progress_file.write_text(
@@ -463,6 +465,71 @@ def test_cache_probe_reports_the_cli_progress(
     assert "analysis" not in client.get("/api/vision/cache").json()
     progress_file.write_text(
         json.dumps({"progress": 1.5, "updated": time.time()}), encoding="utf-8"
+    )
+    assert "analysis" not in client.get("/api/vision/cache").json()
+    # Une étape inconnue ne part pas au panneau.
+    progress_file.write_text(
+        json.dumps({"progress": 0.1, "updated": time.time(), "stage": "bogus"}),
+        encoding="utf-8",
+    )
+    assert client.get("/api/vision/cache").json()["analysis"] == {"progress": 0.1}
+
+
+def test_cache_probe_keeps_a_recent_failure_visible(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    """Le motif d'échec reste affichable plus longtemps qu'une progression."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    cache.write_text(json.dumps(_cache_for(video, timeline)), encoding="utf-8")
+    progress_file = analyzer.progress_path_for(cache)
+
+    progress_file.write_text(
+        json.dumps(
+            {
+                "progress": 0.42,
+                "updated": time.time(),
+                "stage": "failed",
+                "error": "Modèle ONNX introuvable",
+            }
+        ),
+        encoding="utf-8",
+    )
+    analysis = client.get("/api/vision/cache").json()["analysis"]
+    assert analysis["stage"] == "failed"
+    assert analysis["error"] == "Modèle ONNX introuvable"
+
+    # Deux minutes plus tard, une progression serait périmée mais l'échec
+    # doit encore expliquer pourquoi le cache manque.
+    progress_file.write_text(
+        json.dumps(
+            {
+                "progress": 0.42,
+                "updated": time.time() - 120,
+                "stage": "failed",
+                "error": "Modèle ONNX introuvable",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert client.get("/api/vision/cache").json()["analysis"]["error"] == (
+        "Modèle ONNX introuvable"
+    )
+
+    # Au-delà de cinq minutes, l'échec n'est plus d'actualité.
+    progress_file.write_text(
+        json.dumps(
+            {
+                "progress": 0.42,
+                "updated": time.time() - 400,
+                "stage": "failed",
+                "error": "Modèle ONNX introuvable",
+            }
+        ),
+        encoding="utf-8",
     )
     assert "analysis" not in client.get("/api/vision/cache").json()
 

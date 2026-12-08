@@ -124,6 +124,80 @@ describe('DashcamPanel — analyse hors serveur', () => {
     expect(await screen.findByText(/ancien format d'analyse/)).toBeInTheDocument()
     expect(screen.queryByText(/Aucune analyse en cache/)).not.toBeInTheDocument()
   })
+
+  it('affiche l’étape que la CLI est en train d’exécuter', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline.mockResolvedValue({
+      status: 202,
+      data: {
+        status: 'analysis_required',
+        reason: 'missing',
+        error: null,
+        filename: 'clip.mp4',
+        command: 'python -m backend.app.vision.cli clip.mp4',
+      },
+    })
+    mocks.getCacheState.mockResolvedValue({
+      status: 200,
+      data: { mtime: null, analysis: { progress: 0.42, stage: 'detect' } },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(
+      await screen.findByText(/42 %/, {}, { timeout: 6000 }),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Détection des véhicules')).toBeInTheDocument()
+  }, 10000)
+
+  it('affiche le motif d’échec publié par la CLI', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline.mockResolvedValue({
+      status: 202,
+      data: {
+        status: 'analysis_required',
+        reason: 'missing',
+        error: null,
+        filename: 'clip.mp4',
+        command: 'python -m backend.app.vision.cli clip.mp4',
+      },
+    })
+    mocks.getCacheState.mockResolvedValue({
+      status: 200,
+      data: {
+        mtime: null,
+        analysis: {
+          progress: 0.9,
+          stage: 'failed',
+          error: 'Modèle ONNX introuvable',
+        },
+      },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(
+      await screen.findByText("L'analyse a échoué", {}, { timeout: 6000 }),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Modèle ONNX introuvable')).toBeInTheDocument()
+    // Pas de barre de progression pour un échec : elle suggérerait que
+    // l'analyse continue.
+    expect(screen.queryByText(/Analyse en cours/)).not.toBeInTheDocument()
+  }, 10000)
 })
 
 describe('DashcamPanel — cache réécrit', () => {

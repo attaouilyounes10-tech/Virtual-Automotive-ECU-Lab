@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 _model_lock = threading.Lock()
 
+# Étapes publiées avec la progression : la CLI les écrit dans son fichier
+# d'état et le panneau les traduit. « failed » est l'état terminal, publié
+# avec le motif d'échec.
+ANALYSIS_STAGES = ("model", "detect", "speed", "write")
+FAILED_STAGE = "failed"
+
 
 def video_identity(path: Path) -> dict[str, int] | None:
     """Taille et mtime (ns) de la vidéo : ce que son nom seul ne dit pas.
@@ -548,8 +554,14 @@ def analyze(
     output_path: Path | None = None,
     model_path: Path | None = None,
     progress_cb: Callable[[float], None] | None = None,
+    stage_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run the full perception pass and return a JSON-serialisable timeline."""
+    """Run the full perception pass and return a JSON-serialisable timeline.
+
+    `stage_cb` reçoit les étapes de `ANALYSIS_STAGES` : charger le modèle et
+    estimer la vitesse durent longtemps sans nouveau pourcentage, et l'appelant
+    doit pouvoir le dire à l'utilisateur.
+    """
     if model_path is None:
         model_path = _vision_config.DEFAULT_MODEL
     cap = cv2.VideoCapture(str(video_path))
@@ -561,7 +573,11 @@ def analyze(
     duration_s = frame_count / source_fps if frame_count else 0.0
     det_step = max(1, int(round(source_fps / DETECTION_FPS)))
 
+    if stage_cb:
+        stage_cb("model")
     detector = YoloDetector(ensure_model(model_path))
+    if stage_cb:
+        stage_cb("detect")
     tracker = IoUTracker()
     dash_signal: list[float] = []
     frames: list[dict[str, Any]] = []
@@ -591,6 +607,8 @@ def analyze(
 
     cap.release()
 
+    if stage_cb:
+        stage_cb("speed")
     speed_t, speed_v = _speed_series(
         np.array(dash_signal, dtype=np.float32), source_fps
     )
@@ -709,6 +727,8 @@ def analyze(
     }
 
     if output_path is not None:
+        if stage_cb:
+            stage_cb("write")
         write_cache_atomic(
             output_path, json.dumps(result, separators=(",", ":"))
         )

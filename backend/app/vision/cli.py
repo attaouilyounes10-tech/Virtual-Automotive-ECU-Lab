@@ -18,6 +18,7 @@ import argparse
 import collections
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
@@ -29,6 +30,9 @@ MEDIA_DIR = PROJECT_ROOT / "media"
 CACHE_SUFFIX = ".analysis.json"
 # Mêmes extensions que le routeur média, pour ne pas tenter d'analyser autre chose.
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+# Le routeur ignore un état plus vieux que 30 s : sans battement, la barre
+# disparaîtrait pendant le chargement du modèle ou l'estimation de vitesse.
+HEARTBEAT_S = 5.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,57 +122,140 @@ def cache_is_current(video: Path) -> bool:
     return data.get("config_fingerprint") == analyzer.analysis_fingerprint()
 
 
-def progress_tracker(path: Path) -> Callable[[float], None]:
-    """Publie l'avancement de l'analyse pour le panneau dashcam.
+class ProgressPublisher:
+    """État d'analyse publié pour le panneau dashcam.
 
-    Fichier lu par `/api/vision/cache` : écrit à chaque pourcentage, supprimé
-    à la fin de l'analyse, et ignoré par le routeur s'il est trop ancien
-    (analyse interrompue).
+    Le fichier est réécrit à chaque nouveau pourcentage, mais aussi par un
+    battement à intervalle fixe : charger le modèle ou estimer la vitesse
+    dure longtemps sans faire bouger le pourcentage, et le routeur ignore un
+    état de plus de trente secondes. Une analyse réussie efface le fichier ;
+    un échec le laisse en place avec son motif, pour que le panneau puisse
+    l'afficher au lieu de revenir à « analyse requise » sans explication.
     """
-    last = -1
 
-    def report(value: float) -> None:
-        nonlocal last
+    def __init__(
+        self,
+        path: Path,
+        *,
+        interval: float = HEARTBEAT_S,
+        now: Callable[[], float] = time.time,
+    ) -> None:
+        self.path = path
+        self.interval = interval
+        self._now = now
+        self._lock = threading.Lock()
+        self._progress = 0.0
+        self._stage = analyzer.ANALYSIS_STAGES[0]
+        self._error: str | None = None
+        self._last_percent = -1
+        self._published = False
+        self._closed = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Démarre le battement, indépendant des appels à `report`."""
+        self._thread = threading.Thread(
+            target=self._beat, name="vision-progress", daemon=True
+        )
+        self._thread.start()
+
+    def _beat(self) -> None:
+        while not self._stop.wait(self.interval):
+            self.heartbeat()
+
+    def stage(self, name: str) -> None:
+        """Publie l'étape courante, même sans nouveau pourcentage."""
+        with self._lock:
+            if self._closed:
+                return
+            changed = name != self._stage
+            self._stage = name
+            if changed or not self._published:
+                self._publish_locked()
+
+    def report(self, value: float) -> None:
+        """Publie la progression ; le battement s'occupe des paliers lents."""
         percent = min(100, int(value * 100))
-        if percent == last:
-            return
-        last = percent
-        payload = {
-            "progress": round(min(1.0, max(0.0, value)), 4),
-            "updated": time.time(),
+        with self._lock:
+            if self._closed:
+                return
+            self._progress = round(min(1.0, max(0.0, value)), 4)
+            if percent == self._last_percent:
+                return
+            self._last_percent = percent
+            self._publish_locked()
+
+    def fail(self, message: str) -> None:
+        """Publie l'échec : le fichier reste lisible après la fin du processus."""
+        with self._lock:
+            if self._closed:
+                return
+            self._stage = analyzer.FAILED_STAGE
+            self._error = message
+            self._publish_locked()
+
+    def heartbeat(self) -> None:
+        """Rafraîchit `updated` sans rien changer d'autre."""
+        with self._lock:
+            if not self._closed:
+                self._publish_locked()
+
+    def close(self) -> None:
+        """Arrête le battement et efface l'état d'une analyse réussie."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.interval + 1.0)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._error is not None:
+                return
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _publish_locked(self) -> None:
+        payload: dict[str, Any] = {
+            "progress": self._progress,
+            "stage": self._stage,
+            "updated": self._now(),
         }
+        if self._error is not None:
+            payload["error"] = self._error
         try:
-            analyzer.write_cache_atomic(path, json.dumps(payload))
+            analyzer.write_cache_atomic(self.path, json.dumps(payload))
+            self._published = True
         except OSError:
             pass  # le suivi ne doit jamais faire échouer l'analyse
-
-    return report
 
 
 def analyze_video(video: Path, report: Callable[[float], None] | None) -> bool:
     """Analyse une vidéo et écrit son cache ; False si l'analyse a échoué."""
     cache = cache_path_for(video)
-    progress_path = analyzer.progress_path_for(cache)
-    trackers = [progress_tracker(progress_path)]
-    if report is not None:
-        trackers.append(report)
-
-    def publish(value: float) -> None:
-        for tracker in trackers:
-            tracker(value)
+    publisher = ProgressPublisher(analyzer.progress_path_for(cache))
+    publisher.start()
 
     if report is not None:
         print(f"Analyse de {video.name}…", file=sys.stderr)
 
     try:
-        timeline = analyzer.analyze(video, cache, progress_cb=publish)
+        timeline = analyzer.analyze(
+            video,
+            cache,
+            progress_cb=publisher.report,
+            stage_cb=publisher.stage,
+        )
     except Exception as error:  # modèle manquant, vidéo illisible, etc.
+        publisher.fail(str(error))
         if report is not None:
             print(file=sys.stderr)  # termine la ligne de progression
         print(f"Échec de l'analyse : {error}", file=sys.stderr)
         return False
     finally:
-        progress_path.unlink(missing_ok=True)
+        publisher.close()
     if report is not None:
         print(file=sys.stderr)
 

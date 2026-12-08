@@ -115,9 +115,14 @@ remplacé sous le même nom), `source_changed`, `config_changed` (réglages de
 perception modifiés), `invalid` ou `unreadable`. Le panneau adapte son message.
 
 Pendant l'analyse, la CLI publie son avancement dans `<cache>.progress` :
-`/api/vision/cache` le renvoie sous `analysis.progress` et le panneau affiche
-une barre de progression. Le fichier est supprimé à la fin de l'analyse et
-ignoré au-delà de 30 s, pour ne pas figer une barre après une interruption.
+`/api/vision/cache` le renvoie sous `analysis` (`progress` et `stage` —
+`model`, `detect`, `speed` ou `write`) et le panneau affiche une barre avec
+l'étape en cours. Le fichier est réécrit par un battement toutes les cinq
+secondes, même quand le pourcentage ne bouge pas : charger le modèle ou
+estimer la vitesse ne doit pas faire disparaître la barre. Une analyse
+réussie efface le fichier ; un échec y laisse `stage: "failed"` et `error`,
+que le panneau affiche. La progression est ignorée au-delà de 30 s, un échec
+au-delà de 5 min.
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.app.vision.cli media/nuit-f36634a83a.mp4
