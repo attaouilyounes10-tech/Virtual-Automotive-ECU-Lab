@@ -536,7 +536,9 @@ def _analysis_progress() -> dict[str, Any] | None:
     except (KeyError, TypeError, ValueError):
         return None
     stage = data.get("stage")
-    if stage not in _PROGRESS_STAGES:
+    # Un fichier bricolé peut contenir une liste ou un objet : tester
+    # l'appartenance à un ensemble lèverait TypeError à chaque sonde.
+    if not isinstance(stage, str) or stage not in _PROGRESS_STAGES:
         stage = None
     error = data.get("error")
     if not isinstance(error, str) or not error.strip():

@@ -473,6 +473,17 @@ def test_cache_probe_reports_the_cli_progress(
         encoding="utf-8",
     )
     assert client.get("/api/vision/cache").json()["analysis"] == {"progress": 0.1}
+    # Étape non textuelle (liste, objet) : la sonde l'ignore sans planter.
+    for malformed in (["detect"], {"name": "detect"}, 42):
+        progress_file.write_text(
+            json.dumps(
+                {"progress": 0.2, "updated": time.time(), "stage": malformed}
+            ),
+            encoding="utf-8",
+        )
+        assert client.get("/api/vision/cache").json()["analysis"] == {
+            "progress": 0.2
+        }
 
 
 def test_cache_probe_keeps_a_recent_failure_visible(
