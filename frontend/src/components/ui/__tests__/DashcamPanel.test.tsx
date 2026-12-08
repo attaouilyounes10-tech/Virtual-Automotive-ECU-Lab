@@ -182,7 +182,6 @@ describe('DashcamPanel — analyse hors serveur', () => {
         mtime: null,
         analysis: {
           progress: 0.9,
-          stage: 'failed',
           error: 'Modèle ONNX introuvable',
         },
       },

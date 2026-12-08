@@ -510,7 +510,8 @@ def test_cache_probe_keeps_a_recent_failure_visible(
         encoding="utf-8",
     )
     analysis = client.get("/api/vision/cache").json()["analysis"]
-    assert analysis["stage"] == "failed"
+    # L'échec est porté par `error` : l'analyse n'a plus d'étape en cours.
+    assert "stage" not in analysis
     assert analysis["error"] == "Modèle ONNX introuvable"
 
     # Deux minutes plus tard, une progression serait périmée mais l'échec

@@ -36,7 +36,6 @@ const ANALYSIS_STAGE_LABELS: Record<VisionAnalysisStage, string> = {
   detect: 'Détection des véhicules',
   speed: 'Estimation de la vitesse',
   write: 'Écriture du cache',
-  failed: 'Analyse interrompue',
 }
 
 const RISK_LEVELS = [

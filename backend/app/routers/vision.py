@@ -35,7 +35,6 @@ PROGRESS_TTL_S = 30.0
 # Un échec reste affichable plus longtemps : le temps de lire la cause et de
 # corriger, au lieu de revenir à un « analyse requise » sans explication.
 PROGRESS_ERROR_TTL_S = 300.0
-_PROGRESS_STAGES = {*analyzer.ANALYSIS_STAGES, analyzer.FAILED_STAGE}
 
 # Protège tous les globaux qui suivent. Le verrou n'est acquis qu'une fois
 # par point d'entrée (routes, `_ensure`, `_job`) : les helpers qui
@@ -535,14 +534,15 @@ def _analysis_progress() -> dict[str, Any] | None:
         updated = float(data["updated"])
     except (KeyError, TypeError, ValueError):
         return None
-    stage = data.get("stage")
-    # Un fichier bricolé peut contenir une liste ou un objet : tester
-    # l'appartenance à un ensemble lèverait TypeError à chaque sonde.
-    if not isinstance(stage, str) or stage not in _PROGRESS_STAGES:
-        stage = None
     error = data.get("error")
     if not isinstance(error, str) or not error.strip():
         error = None
+    stage = data.get("stage")
+    # Une étape non textuelle ou inconnue est ignorée ; « failed » n'est pas
+    # une étape : l'échec est porté par `error`, et l'analyse n'a plus cours.
+    # (Tester une valeur non hachable lèverait TypeError à chaque sonde.)
+    if error is not None or not isinstance(stage, str) or stage not in analyzer.ANALYSIS_STAGES:
+        stage = None
     ttl = PROGRESS_ERROR_TTL_S if error is not None else PROGRESS_TTL_S
     if not 0.0 <= progress <= 1.0 or time.time() - updated > ttl:
         return None

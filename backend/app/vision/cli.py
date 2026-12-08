@@ -148,13 +148,13 @@ class ProgressPublisher:
         self._stage = analyzer.ANALYSIS_STAGES[0]
         self._error: str | None = None
         self._last_percent = -1
-        self._published = False
         self._closed = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        """Démarre le battement, indépendant des appels à `report`."""
+        """Publie l'état initial puis démarre le battement indépendant."""
+        self.heartbeat()
         self._thread = threading.Thread(
             target=self._beat, name="vision-progress", daemon=True
         )
@@ -167,12 +167,10 @@ class ProgressPublisher:
     def stage(self, name: str) -> None:
         """Publie l'étape courante, même sans nouveau pourcentage."""
         with self._lock:
-            if self._closed:
+            if self._closed or name == self._stage:
                 return
-            changed = name != self._stage
             self._stage = name
-            if changed or not self._published:
-                self._publish_locked()
+            self._publish_locked()
 
     def report(self, value: float) -> None:
         """Publie la progression ; le battement s'occupe des paliers lents."""
@@ -205,7 +203,9 @@ class ProgressPublisher:
         """Arrête le battement et efface l'état d'une analyse réussie."""
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=self.interval + 1.0)
+            # `_stop.wait` se réveille immédiatement : pas besoin d'attendre
+            # tout un intervalle de battement.
+            self._thread.join(timeout=1.0)
         with self._lock:
             if self._closed:
                 return
@@ -227,7 +227,6 @@ class ProgressPublisher:
             payload["error"] = self._error
         try:
             analyzer.write_cache_atomic(self.path, json.dumps(payload))
-            self._published = True
         except OSError:
             pass  # le suivi ne doit jamais faire échouer l'analyse
 
