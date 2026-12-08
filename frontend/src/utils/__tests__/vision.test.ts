@@ -59,13 +59,7 @@ describe('riskEpisodes', () => {
     ])
 
     expect(episodes).toEqual([
-      {
-        t_start: 1,
-        t_end: 1.5,
-        peak_risk: 2,
-        first_aeb_t: null,
-        min_distance_m: 24,
-      },
+      { t_start: 1, t_end: 1.5, peak_risk: 2, first_aeb_t: null },
     ])
   })
 
@@ -84,13 +78,17 @@ describe('riskEpisodes', () => {
     const episodes = riskEpisodes([
       frame(8, 2),
       frame(8.5, 2),
-      frame(9, 3, { lead_distance_m: 12 }),
-      frame(9.5, 3, { lead_distance_m: 9 }),
+      frame(9, 3),
+      frame(9.5, 3),
     ])
 
     expect(episodes).toHaveLength(1)
-    expect(episodes[0]).toMatchObject({ peak_risk: 3, first_aeb_t: 9 })
-    expect(episodes[0].min_distance_m).toBe(9)
+    expect(episodes[0]).toMatchObject({
+      t_start: 8,
+      t_end: 9.5,
+      peak_risk: 3,
+      first_aeb_t: 9,
+    })
   })
 })
 
@@ -100,7 +98,6 @@ describe('episodeSeekTime', () => {
     t_end: 10,
     peak_risk: 3,
     first_aeb_t: 9,
-    min_distance_m: 9,
   }
 
   it('démarre deux secondes avant le premier AEB', () => {

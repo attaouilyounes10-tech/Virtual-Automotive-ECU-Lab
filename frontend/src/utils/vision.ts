@@ -33,12 +33,11 @@ export interface RiskEpisode {
   t_end: number
   peak_risk: number
   first_aeb_t: number | null
-  min_distance_m: number | null
 }
 
 // Deux alertes séparées de moins de 1,5 s (9 trames à 6 fps) appartiennent au
 // même événement : le risque retombe parfois d'un niveau pendant un freinage.
-export const EPISODE_GAP_S = 1.5
+const EPISODE_GAP_S = 1.5
 // Un seul passage au-dessus du seuil est une détection instable, pas un
 // événement : il faut au moins deux trames actives.
 const MIN_ACTIVE_FRAMES = 2
@@ -56,21 +55,11 @@ export function riskEpisodes(frames: readonly VisionFrame[]): RiskEpisode[] {
       return
     }
     const first_aeb = active.find((frame) => frame.aeb)
-    let minDistance: number | null = null
-    for (const frame of active) {
-      if (
-        frame.lead_distance_m !== null &&
-        (minDistance === null || frame.lead_distance_m < minDistance)
-      ) {
-        minDistance = frame.lead_distance_m
-      }
-    }
     episodes.push({
       t_start: active[0].t,
       t_end: active[active.length - 1].t,
       peak_risk: Math.max(...active.map((frame) => frame.risk)),
       first_aeb_t: first_aeb ? first_aeb.t : null,
-      min_distance_m: minDistance,
     })
     active = []
   }
@@ -86,10 +75,7 @@ export function riskEpisodes(frames: readonly VisionFrame[]): RiskEpisode[] {
 }
 
 /** Instant où démarrer la lecture : juste avant le premier AEB de l'épisode. */
-export function episodeSeekTime(
-  episode: RiskEpisode,
-  leadSeconds = SEEK_LEAD_S,
-): number {
+export function episodeSeekTime(episode: RiskEpisode): number {
   const anchor = episode.first_aeb_t ?? episode.t_start
-  return Math.max(0, Math.round((anchor - leadSeconds) * 1000) / 1000)
+  return Math.max(0, anchor - SEEK_LEAD_S)
 }

@@ -856,21 +856,20 @@ export default function DashcamPanel() {
           </span>
           {episodes.map((episode, index) => {
             const braking = episode.first_aeb_t !== null
+            const severe = episode.peak_risk >= 3
             return (
               <button
                 key={`${episode.t_start}-${index}`}
                 type="button"
                 onClick={() => jumpToEpisode(episode)}
                 className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
-                  braking
+                  severe
                     ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25'
                     : 'border-orange-500/30 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20'
                 }`}
-                title={
-                  braking
-                    ? 'Aller au freinage d’urgence'
-                    : 'Aller à l’alerte de collision'
-                }
+                title={`${braking ? 'Freinage' : 'Alerte'} de ${formatSeconds(
+                  episode.t_start,
+                )} à ${formatSeconds(episode.t_end)}`}
               >
                 {formatSeconds(episode.t_start)} · {braking ? 'freinage' : 'alerte'}
               </button>
