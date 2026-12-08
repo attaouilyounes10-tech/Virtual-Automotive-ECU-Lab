@@ -295,6 +295,41 @@ describe('DashcamPanel — cache réécrit', () => {
     expect(screen.queryByText('2 images analysées')).not.toBeInTheDocument()
   }, 15000)
 
+  it('affiche la vitesse réellement appliquée quand le VCU la maintient', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    const data = timeline(2, 1)
+    // La trame n'est pas valide : le VCU garde la mesure précédente.
+    data.frames = data.frames.map((frame, index) =>
+      index === 0 ? { ...frame, speed_kmh: 117, speed_valid: false } : frame,
+    )
+    mocks.getTimeline.mockResolvedValue({ status: 200, data })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 1 } })
+    mocks.sync.mockResolvedValue({
+      data: { speed_kmh: 63.8, speed_valid: false, speed_held: true },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('2 images analysées')).toBeInTheDocument()
+    // La synchronisation est déclenchée par la lecture ; en jsdom, un
+    // `timeupdate` suffit à faire répondre `/vision/sync`.
+    const video = document.querySelector('video')
+    expect(video).not.toBeNull()
+    fireEvent.timeUpdate(video!)
+
+    expect(await screen.findByText('Vitesse maintenue')).toBeInTheDocument()
+    // Superposition et carte des métriques affichent la valeur appliquée.
+    expect(screen.getAllByText(/63\.8/)).toHaveLength(2)
+    expect(screen.queryByText(/117\.0/)).not.toBeInTheDocument()
+  })
+
   it('signale une vitesse estimée douteuse', async () => {
     mocks.getConfig.mockResolvedValue({
       data: {

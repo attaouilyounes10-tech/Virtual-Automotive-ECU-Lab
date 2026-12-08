@@ -111,6 +111,9 @@ export interface VisionSyncResult {
   vision_mode: boolean
   applied_t: number
   speed_kmh: number
+  // Vitesse réellement appliquée au VCU : maintenue si l'image ne mesurait pas.
+  speed_valid?: boolean
+  speed_held?: boolean
   lead_distance_m: number | null
   risk: number
   fcw: boolean
