@@ -10,7 +10,7 @@ The dashcam video is the single data source: YOLOv8 perception estimates speed, 
 
 ## ✨ Features
 
-- **Dashcam video as the single data source** — import a sequence; YOLOv8 perception computes speed, lead distance, TTC and collision risk
+- **Dashcam video as the single data source** — import a sequence; YOLOv8 perception computes speed, lead distance, TTC and collision risk, with risk episodes you can jump to and a flag when the speed is only interpolated
 - **Virtual CAN Bus** — software pub/sub bus with 1000-frame history, thread-safe, DBC-encoded
 - **Four simulated ECUs**
   - **ADAS_ECU** — FCW (Forward Collision Warning) and AEB (Autonomous Emergency Braking) driven by the perceived risk
@@ -102,17 +102,17 @@ Swagger UI: **http://localhost:8000/api/docs**
 
 #### Analyse hors serveur
 
-Une vidéo sans cache est analysée dans un thread du serveur (environ cinq
-minutes pour une vidéo de trois minutes) et les autres routes répondent
-lentement pendant ce temps. Le serveur ne lance donc jamais l'analyse : sans
-cache, `/api/vision/timeline` répond `202 analysis_required` avec la commande
-à exécuter (le panneau dashcam l'affiche). Analysez la vidéo dans un processus
-séparé : le cache écrit est celui que le serveur recharge.
+Le serveur n'analyse jamais une vidéo : cinq minutes de YOLO dans le processus
+FastAPI monopoliseraient le CPU et les autres routes répondraient lentement.
+Sans cache utilisable, `/api/vision/timeline` répond `202 analysis_required`
+avec la commande à exécuter (le panneau dashcam l'affiche). L'analyse tourne
+dans un processus séparé et écrit le cache que le serveur recharge.
 
 La réponse 202 précise aussi `reason` : `missing` (aucun cache), `outdated`
-(ancien format, sans taille/mtime de la vidéo), `video_changed` (fichier
-remplacé sous le même nom), `source_changed`, `config_changed` (réglages de
-perception modifiés), `invalid` ou `unreadable`. Le panneau adapte son message.
+(format incomplet : identité de la vidéo ou validité de vitesse absente),
+`video_changed` (fichier remplacé sous le même nom), `source_changed`,
+`config_changed` (réglages de perception modifiés), `invalid` ou
+`unreadable`. Le panneau adapte son message.
 
 Pendant l'analyse, la CLI publie son avancement dans `<cache>.progress` :
 `/api/vision/cache` le renvoie sous `analysis` (`progress` et `stage` —
@@ -121,8 +121,28 @@ l'étape en cours. Le fichier est réécrit par un battement toutes les cinq
 secondes, même quand le pourcentage ne bouge pas : charger le modèle ou
 estimer la vitesse ne doit pas faire disparaître la barre. Une analyse
 réussie efface le fichier ; un échec y laisse `stage: "failed"` et `error`,
-que le panneau affiche. La progression est ignorée au-delà de 30 s, un échec
-au-delà de 5 min.
+que le panneau affiche avec la cause. La progression est ignorée au-delà de
+30 s, un échec au-delà de 5 min.
+
+#### Validité de la vitesse
+
+La vitesse est estimée par la période des bandes de voie, fenêtre par
+fenêtre. `np.interp` comble les fenêtres manquantes et extrapole aux
+extrémités : sans contrôle, une valeur interpolée serait présentée comme une
+mesure. Chaque trame du cache porte donc `speed_valid`, faux quand aucune
+fenêtre mesurée n'est à moins de 2,5 s ou quand la trame sort de la plage
+mesurée. La valeur de repli reste 90 km/h, mais le panneau affiche « Vitesse
+estimée peu fiable » tant que la trame courante n'est pas valide. Un cache
+sans ce champ est `outdated` : `--all` le régénère.
+
+#### Événements de risque
+
+Le panneau calcule l'index depuis les trames déjà chargées, sans requête ni
+régénération : un épisode regroupe les trames `risk >= 2` séparées de 1,5 s au
+plus, et un pic isolé d'une seule trame est ignoré. Seuls les épisodes avec
+freinage (premier `aeb`) sont affichés comme boutons ; un clic démarre la
+lecture deux secondes avant ce premier AEB. Les alertes sans freinage sont
+résumées par un compteur.
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.app.vision.cli media/nuit-f36634a83a.mp4
