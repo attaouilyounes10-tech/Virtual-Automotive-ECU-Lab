@@ -98,6 +98,32 @@ describe('DashcamPanel — analyse hors serveur', () => {
     ).toBeInTheDocument()
     expect(screen.queryByText(/Analyse de la vidéo en cours/)).not.toBeInTheDocument()
   })
+
+  it('explique pourquoi le cache existant ne convient plus', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline.mockResolvedValue({
+      status: 202,
+      data: {
+        status: 'analysis_required',
+        reason: 'outdated',
+        error: null,
+        filename: 'clip.mp4',
+        command: 'python -m backend.app.vision.cli clip.mp4',
+      },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText(/ancien format d'analyse/)).toBeInTheDocument()
+    expect(screen.queryByText(/Aucune analyse en cache/)).not.toBeInTheDocument()
+  })
 })
 
 describe('DashcamPanel — cache réécrit', () => {

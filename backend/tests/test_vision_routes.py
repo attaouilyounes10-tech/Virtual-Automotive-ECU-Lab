@@ -335,6 +335,49 @@ def test_cache_is_rejected_when_the_video_changes_under_the_same_name(
     assert rewritten.json()["status"] == "analysis_required"
 
 
+def test_analysis_required_reason_says_why_the_cache_is_unusable(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    """Le panneau doit distinguer « pas de cache » d'un cache périmé."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+
+    def reason() -> str | None:
+        response = client.get("/api/vision/timeline")
+        assert response.status_code == 202, response.text
+        return response.json()["reason"]
+
+    assert reason() == "missing"
+
+    usable = _cache_for(video, timeline)
+    without_identity = {
+        **usable,
+        "video": {
+            key: value
+            for key, value in usable["video"].items()
+            if key not in {"size_bytes", "mtime_ns"}
+        },
+    }
+    cache.write_text(json.dumps(without_identity), encoding="utf-8")
+    assert reason() == "outdated"
+
+    cache.write_text(
+        json.dumps(_cache_for(video, timeline, fingerprint="0" * 40)),
+        encoding="utf-8",
+    )
+    assert reason() == "config_changed"
+
+    cache.write_text("{ tronqué", encoding="utf-8")
+    assert reason() == "unreadable"
+
+    cache.write_text(json.dumps(usable), encoding="utf-8")
+    video.write_bytes(b"video remplacee")
+    assert reason() == "video_changed"
+
+
 def test_enabling_vision_mode_requires_a_ready_timeline(
     client: TestClient, monkeypatch
 ) -> None:

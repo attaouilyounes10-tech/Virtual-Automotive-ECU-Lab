@@ -83,3 +83,51 @@ def test_cli_writes_a_cache_the_router_reloads(
     assert vision._load_cache() is True
     assert vision._state["status"] == "ready"
     assert [frame["risk"] for frame in vision._timeline["frames"]] == [0, 3]
+
+
+def test_all_reanalyzes_only_the_caches_that_do_not_match(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """`--all` ne réanalyse que les vidéos sans cache utilisable."""
+    media = tmp_path / "media"
+    media.mkdir()
+    fresh = media / "fraiche.mp4"
+    fresh.write_bytes(b"video")
+    stale = media / "perimee.mp4"
+    stale.write_bytes(b"video perimee")
+
+    current = {
+        "config_fingerprint": analyzer.analysis_fingerprint(),
+        "video": {
+            "filename": fresh.name,
+            "url": f"/api/media/videos/{fresh.name}",
+            **(analyzer.video_identity(fresh) or {}),
+        },
+        "frames": [{"t": 0.0}],
+    }
+    cli.cache_path_for(fresh).write_text(json.dumps(current), encoding="utf-8")
+
+    # Ancien format : le cache ne porte pas l'identité de la vidéo.
+    old = {
+        "config_fingerprint": analyzer.analysis_fingerprint(),
+        "video": {"filename": stale.name, "url": f"/api/media/videos/{stale.name}"},
+        "frames": [{"t": 0.0}],
+    }
+    cli.cache_path_for(stale).write_text(json.dumps(old), encoding="utf-8")
+
+    analyzed: list[str] = []
+
+    def fake_analyze(
+        video_path: Path, output_path: Path | None = None, **kwargs
+    ) -> dict:
+        timeline = _fake_timeline(video_path)
+        output_path.write_text(json.dumps(timeline), encoding="utf-8")
+        analyzed.append(video_path.name)
+        return timeline
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+
+    assert cli.main(["--all", "--media-dir", str(media), "--quiet"]) == 0
+    assert analyzed == ["perimee.mp4"]
+    assert "fraiche.mp4 : cache à jour" in capsys.readouterr().out
+    assert cli.cache_is_current(stale) is True

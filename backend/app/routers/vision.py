@@ -41,7 +41,7 @@ _timeline_mtime: float | None = None
 _video_path: Path | None = None
 _cache_path: Path | None = None
 _missing_source: str | None = None
-_state: dict[str, Any] = {"status": "idle", "error": None}
+_state: dict[str, Any] = {"status": "idle", "reason": None, "error": None}
 # Le serveur n'analyse jamais : sans cache à jour, il répond qu'il faut lancer
 # la CLI d'analyse hors serveur.
 _ANALYSIS_REQUIRED = "analysis_required"
@@ -101,6 +101,7 @@ def _clear_source(missing: str | None) -> None:
     _missing_source = missing
     _state.update(
         status="unavailable" if missing else "idle",
+        reason=None,
         error=f"La vidéo source « {missing} » n'existe plus." if missing else None,
     )
 
@@ -128,7 +129,7 @@ def _ensure_source() -> None:
             _video_path = restored
             _cache_path = restored.with_suffix(".analysis.json")
             _missing_source = None
-            _state.update(status="idle", error=None)
+            _state.update(status="idle", reason=None, error=None)
             return
 
         saved = _saved_video_name()
@@ -159,21 +160,7 @@ def _set_video(path: Path | None) -> None:
         _timeline = None
         _timeline_mtime = None
         _missing_source = None
-        _state.update(status="idle", error=None)
-
-
-def _cache_is_fresh() -> bool:
-    """Cache plus récent que la source (appelant : `_lock` tenu)."""
-    try:
-        return (
-            _cache_path is not None
-            and _video_path is not None
-            and _cache_path.exists()
-            and _cache_path.stat().st_mtime >= _video_path.stat().st_mtime
-        )
-    except OSError:
-        # Fichier supprimé entre la vérification et le stat.
-        return False
+        _state.update(status="idle", reason=None, error=None)
 
 
 def _timeline_matches_source(data: Any) -> bool:
@@ -181,32 +168,9 @@ def _timeline_matches_source(data: Any) -> bool:
 
     Appelant : `_lock` tenu (`_load_cache` et `_ensure`).
     """
-    if _video_path is None or not isinstance(data, dict):
+    if _video_path is None:
         return False
-    video = data.get("video")
-    frames = data.get("frames")
-    if not (
-        isinstance(video, dict)
-        and isinstance(frames, list)
-        and video.get("filename") == _video_path.name
-        and isinstance(video.get("url"), str)
-    ):
-        return False
-    # Le nom ne suffit pas : une vidéo remplacée sous le même nom doit
-    # invalider l'analyse, sinon le véhicule roulerait sur des détections qui
-    # ne décrivent plus l'image.
-    identity = analyzer.video_identity(_video_path)
-    if identity is None or (
-        video.get("size_bytes"), video.get("mtime_ns")
-    ) != (identity["size_bytes"], identity["mtime_ns"]):
-        return False
-    # La recherche binaire de trame suppose une timeline triée : un cache
-    # incohérent doit être réanalysé plutôt que servir une mauvaise image.
-    try:
-        times = [float(frame["t"]) for frame in frames]
-    except (KeyError, TypeError, ValueError):
-        return False
-    return all(before <= after for before, after in zip(times, times[1:]))
+    return analyzer.cache_mismatch(data, _video_path) is None
 
 
 def _cache_mtime() -> float | None:
@@ -256,8 +220,9 @@ def _load_cache() -> bool:
     with _lock:
         if _timeline is not None:
             return True
-        if not _cache_is_fresh():
-            _state.update(status=_ANALYSIS_REQUIRED, error=None)
+        if _cache_path is None or not _cache_path.exists():
+            # Aucun fichier du tout : la CLI doit produire l'analyse.
+            _state.update(status=_ANALYSIS_REQUIRED, reason="missing", error=None)
             return False
         cache_path = _cache_path
         # mtime avant lecture : si le fichier est réécrit entre-temps, la
@@ -273,7 +238,9 @@ def _load_cache() -> bool:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
     except Exception as error:  # cache corrompu : la CLI doit le réécrire
         with _lock:
-            _state.update(status=_ANALYSIS_REQUIRED, error=str(error))
+            _state.update(
+                status=_ANALYSIS_REQUIRED, reason="unreadable", error=str(error)
+            )
         return False
 
     with _lock:
@@ -282,19 +249,24 @@ def _load_cache() -> bool:
         # La source a pu changer pendant la lecture : ce cache n'est alors
         # plus celui de la vidéo active.
         if _video_path is None or _video_path.name != video_name:
-            _state.update(status=_ANALYSIS_REQUIRED, error=None)
+            _state.update(
+                status=_ANALYSIS_REQUIRED, reason="source_changed", error=None
+            )
             return False
-        # Cache inutilisable : autre source (même racine, autre extension) ou
-        # réglages de perception modifiés depuis l'analyse (seuils de risque,
-        # modèle, géométrie).
-        if not _timeline_matches_source(data) or (
-            data.get("config_fingerprint") != analyzer.analysis_fingerprint()
+        # Cache inutilisable : autre source, vidéo remplacée depuis l'analyse,
+        # ancien format, trames incohérentes ou réglages de perception changés.
+        # Le motif part au frontend, qui adapte son message.
+        reason = analyzer.cache_mismatch(data, _video_path)
+        if reason is None and data.get("config_fingerprint") != (
+            analyzer.analysis_fingerprint()
         ):
-            _state.update(status=_ANALYSIS_REQUIRED, error=None)
+            reason = "config_changed"
+        if reason is not None:
+            _state.update(status=_ANALYSIS_REQUIRED, reason=reason, error=None)
             return False
         _timeline = data
         _timeline_mtime = cache_mtime
-        _state.update(status="ready", error=None)
+        _state.update(status="ready", reason=None, error=None)
         return True
 
 
@@ -344,6 +316,7 @@ def _analysis_payload() -> dict[str, Any]:
         error = _state["error"]
         return {
             "status": _ANALYSIS_REQUIRED,
+            "reason": _state.get("reason"),
             "error": error,
             "filename": video.name if video is not None else None,
             "command": analysis_command(video),
@@ -544,5 +517,5 @@ def vision_reanalyze() -> dict[str, Any] | JSONResponse:
         _timeline = None
         if _cache_path is not None:
             _cache_path.unlink(missing_ok=True)
-        _state.update(status=_ANALYSIS_REQUIRED, error=None)
+        _state.update(status=_ANALYSIS_REQUIRED, reason="missing", error=None)
     return _analysis_payload()

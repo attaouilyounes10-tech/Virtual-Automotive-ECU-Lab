@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
 import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
@@ -25,6 +26,8 @@ from . import analyzer
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MEDIA_DIR = PROJECT_ROOT / "media"
 CACHE_SUFFIX = ".analysis.json"
+# Mêmes extensions que le routeur média, pour ne pas tenter d'analyser autre chose.
+VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,9 +35,20 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m backend.app.vision.cli",
         description="Analyse une vidéo dashcam et écrit son cache d'analyse.",
     )
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument(
         "video",
+        nargs="?",
         help="Chemin de la vidéo, ou nom de fichier cherché dans le dossier media/.",
+    )
+    target.add_argument(
+        "--all",
+        dest="all_videos",
+        action="store_true",
+        help=(
+            "Réanalyse toutes les vidéos du dossier dont le cache manque, "
+            "ne décrit plus la vidéo ou vient d'un ancien format."
+        ),
     )
     parser.add_argument(
         "--media-dir",
@@ -92,15 +106,20 @@ def summarize(timeline: dict[str, Any], video: Path, cache: Path) -> str:
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    video = resolve_video(args.video, args.media_dir)
-    if not video.is_file():
-        print(f"Vidéo introuvable : {video}", file=sys.stderr)
-        return 1
+def cache_is_current(video: Path) -> bool:
+    """Le cache voisin décrit-il encore cette vidéo et les réglages actuels ?"""
+    try:
+        data = json.loads(cache_path_for(video).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if analyzer.cache_mismatch(data, video) is not None:
+        return False
+    return data.get("config_fingerprint") == analyzer.analysis_fingerprint()
 
+
+def analyze_video(video: Path, report: Callable[[float], None] | None) -> bool:
+    """Analyse une vidéo et écrit son cache ; False si l'analyse a échoué."""
     cache = cache_path_for(video)
-    report = None if args.quiet else progress_printer(sys.stderr)
     if report is not None:
         print(f"Analyse de {video.name}…", file=sys.stderr)
 
@@ -110,12 +129,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         if report is not None:
             print(file=sys.stderr)  # termine la ligne de progression
         print(f"Échec de l'analyse : {error}", file=sys.stderr)
-        return 1
+        return False
     if report is not None:
         print(file=sys.stderr)
 
     print(summarize(timeline, video, cache))
-    return 0
+    return True
+
+
+def analyze_all(media_dir: Path, report: Callable[[float], None] | None) -> int:
+    """Régénère les caches manquants ou périmés du dossier, et eux seuls."""
+    try:
+        videos = sorted(
+            path
+            for path in media_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in VIDEO_SUFFIXES
+        )
+    except OSError as error:
+        print(f"Dossier illisible : {error}", file=sys.stderr)
+        return 1
+    if not videos:
+        print(f"Aucune vidéo dans {media_dir}.", file=sys.stderr)
+        return 1
+
+    analyzed = 0
+    failed = 0
+    for video in videos:
+        if cache_is_current(video):
+            print(f"{video.name} : cache à jour")
+            continue
+        analyzed += 1
+        if not analyze_video(video, report):
+            failed += 1
+
+    print(f"{analyzed} vidéo(s) réanalysée(s), {failed} échec(s)")
+    return 1 if failed else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    report = None if args.quiet else progress_printer(sys.stderr)
+
+    if args.all_videos:
+        return analyze_all(args.media_dir, report)
+
+    video = resolve_video(args.video, args.media_dir)
+    if not video.is_file():
+        print(f"Vidéo introuvable : {video}", file=sys.stderr)
+        return 1
+    return 0 if analyze_video(video, report) else 1
 
 
 if __name__ == "__main__":

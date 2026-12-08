@@ -109,10 +109,17 @@ cache, `/api/vision/timeline` répond `202 analysis_required` avec la commande
 à exécuter (le panneau dashcam l'affiche). Analysez la vidéo dans un processus
 séparé : le cache écrit est celui que le serveur recharge.
 
+La réponse 202 précise aussi `reason` : `missing` (aucun cache), `outdated`
+(ancien format, sans taille/mtime de la vidéo), `video_changed` (fichier
+remplacé sous le même nom), `source_changed`, `config_changed` (réglages de
+perception modifiés), `invalid` ou `unreadable`. Le panneau adapte son message.
+
 ```powershell
 .\.venv\Scripts\python.exe -m backend.app.vision.cli media/nuit-f36634a83a.mp4
 # nom de fichier seul : cherché dans media/
 .\.venv\Scripts\python.exe -m backend.app.vision.cli nuit-f36634a83a.mp4
+# toutes les vidéos dont le cache manque ou ne correspond plus :
+.\.venv\Scripts\python.exe -m backend.app.vision.cli --all
 ```
 
 ### 2. Frontend

@@ -54,6 +54,44 @@ def video_identity(path: Path) -> dict[str, int] | None:
     return {"size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
+def cache_mismatch(data: Any, video_path: Path) -> str | None:
+    """Pourquoi ce cache ne décrit plus cette vidéo ? (None s'il est utilisable)
+
+    Le nom seul ne suffit pas : une vidéo remplacée sous le même nom ou un
+    cache écrit par un ancien format doivent mener à une réanalyse, avec un
+    motif distinct pour que l'interface puisse le dire à l'utilisateur.
+    """
+    if not isinstance(data, dict):
+        return "invalid"
+    video = data.get("video")
+    frames = data.get("frames")
+    if not isinstance(video, dict) or not isinstance(frames, list):
+        return "invalid"
+    if video.get("filename") != video_path.name or not isinstance(
+        video.get("url"), str
+    ):
+        return "source_changed"
+    identity = video_identity(video_path)
+    if identity is None:
+        return "source_changed"
+    if "size_bytes" not in video or "mtime_ns" not in video:
+        return "outdated"
+    if (video["size_bytes"], video["mtime_ns"]) != (
+        identity["size_bytes"],
+        identity["mtime_ns"],
+    ):
+        return "video_changed"
+    # La recherche binaire de trame suppose une timeline triée : un cache
+    # incohérent doit être réanalysé plutôt que servir une mauvaise image.
+    try:
+        times = [float(frame["t"]) for frame in frames]
+    except (KeyError, TypeError, ValueError):
+        return "invalid"
+    if any(before > after for before, after in zip(times, times[1:])):
+        return "invalid"
+    return None
+
+
 def write_cache_atomic(path: Path, payload: str) -> None:
     """Écrit le cache via un temporaire renommé : jamais de fichier tronqué.
 

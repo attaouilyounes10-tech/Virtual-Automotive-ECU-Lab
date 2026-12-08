@@ -6,11 +6,27 @@ import { useVideoSource } from '../../contexts/VideoSourceContext'
 import { detectionColor } from '../../utils/risk'
 import { nearestFrame } from '../../utils/vision'
 import type {
+  VisionAnalysisReason,
   VisionConfig,
   VisionFrame,
   VisionStatus,
   VisionTimeline,
 } from '../../types/vision'
+
+// Pourquoi le panneau réclame une analyse : absence de cache ou cache présent
+// mais inutilisable (ancien format, vidéo remplacée, réglages changés…).
+const ANALYSIS_REASONS: Record<VisionAnalysisReason, string> = {
+  missing: 'Aucune analyse en cache pour cette vidéo.',
+  outdated:
+    "Le cache de cette vidéo a été écrit par un ancien format d'analyse : il ne permet plus de vérifier qu'il décrit bien le fichier.",
+  video_changed:
+    'La vidéo a changé depuis son analyse (taille ou date de modification) : le cache décrit d’autres images.',
+  source_changed: 'Le cache présent décrit une autre vidéo.',
+  config_changed:
+    'Les réglages de perception ont changé depuis la dernière analyse : le cache ne correspond plus au modèle actuel.',
+  invalid: 'Le cache de cette vidéo est incohérent (trames illisibles ou non triées).',
+  unreadable: 'Le cache de cette vidéo est illisible (fichier tronqué ou JSON invalide).',
+}
 
 const RISK_LEVELS = [
   {
@@ -477,8 +493,8 @@ export default function DashcamPanel() {
               Analyse vidéo requise
             </p>
             <p className="text-xs text-gray-400">
-              Aucune analyse en cache pour cette vidéo. Le serveur ne lance plus
-              YOLO : exécutez cette commande dans un terminal, le panneau se
+              {ANALYSIS_REASONS[status?.reason ?? 'missing']} Le serveur ne lance
+              plus YOLO : exécutez cette commande dans un terminal, le panneau se
               rechargera ensuite automatiquement.
             </p>
             <code className="block break-all rounded-lg border border-gray-800 bg-gray-950 p-2 text-xs text-cyan-300">

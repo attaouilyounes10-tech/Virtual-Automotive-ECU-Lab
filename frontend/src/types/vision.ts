@@ -66,8 +66,20 @@ export interface VisionSourceUnavailable {
   filename: string
 }
 
+// Pourquoi le serveur réclame une analyse : cache absent, ou présent mais
+// inutilisable (ancien format, vidéo remplacée, réglages changés…).
+export type VisionAnalysisReason =
+  | 'missing'
+  | 'outdated'
+  | 'video_changed'
+  | 'source_changed'
+  | 'config_changed'
+  | 'invalid'
+  | 'unreadable'
+
 export interface VisionStatus {
   status: VisionAnalysisStatus
+  reason?: VisionAnalysisReason | null
   error: string | null
   source_unavailable?: VisionSourceUnavailable | null
   filename?: string | null
