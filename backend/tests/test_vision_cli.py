@@ -43,8 +43,8 @@ def _fake_timeline(video: Path) -> dict:
             **(analyzer.video_identity(video) or {}),
         },
         "frames": [
-            {"t": 0.0, "risk": 0, "speed_kmh": 90.0},
-            {"t": 0.5, "risk": 3, "speed_kmh": 92.0},
+            {"t": 0.0, "risk": 0, "speed_kmh": 90.0, "speed_valid": True},
+            {"t": 0.5, "risk": 3, "speed_kmh": 92.0, "speed_valid": True},
         ],
     }
 
@@ -229,7 +229,7 @@ def test_all_reanalyzes_only_the_caches_that_do_not_match(
             "url": f"/api/media/videos/{fresh.name}",
             **(analyzer.video_identity(fresh) or {}),
         },
-        "frames": [{"t": 0.0}],
+        "frames": [{"t": 0.0, "speed_valid": True}],
     }
     cli.cache_path_for(fresh).write_text(json.dumps(current), encoding="utf-8")
 

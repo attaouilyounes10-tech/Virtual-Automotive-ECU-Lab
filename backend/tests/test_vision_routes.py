@@ -20,6 +20,7 @@ def _frame(t: float, speed: float, distance: float | None, risk: int) -> dict:
         "t": t,
         "detections": [],
         "speed_kmh": speed,
+        "speed_valid": True,
         "lead": None,
         "lead_distance_m": distance,
         "relative_speed_mps": -2.0,
@@ -415,6 +416,17 @@ def test_analysis_required_reason_says_why_the_cache_is_unusable(
         },
     }
     cache.write_text(json.dumps(without_identity), encoding="utf-8")
+    assert reason() == "outdated"
+
+    # Cache d'avant la validité de vitesse : il ne décrit plus le format courant.
+    without_speed_valid = {
+        **usable,
+        "frames": [
+            {key: value for key, value in frame.items() if key != "speed_valid"}
+            for frame in usable["frames"]
+        ],
+    }
+    cache.write_text(json.dumps(without_speed_valid), encoding="utf-8")
     assert reason() == "outdated"
 
     cache.write_text(
