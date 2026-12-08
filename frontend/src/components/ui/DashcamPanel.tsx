@@ -616,6 +616,11 @@ export default function DashcamPanel() {
   const lead = frame?.lead ?? null
   const risk = RISK_LEVELS[frame?.risk ?? 0] ?? RISK_LEVELS[0]
   const detectionCount = frame?.detections.length ?? 0
+  // Seuls les freinages méritent un saut ; les alertes sans AEB sont comptées.
+  const brakingEpisodes = episodes.filter(
+    (episode) => episode.first_aeb_t !== null,
+  )
+  const alertCount = episodes.length - brakingEpisodes.length
 
   return (
     <section className="bg-gray-900 border border-gray-800 rounded-2xl p-4 md:p-5 space-y-4">
@@ -854,27 +859,27 @@ export default function DashcamPanel() {
           <span className="text-[10px] uppercase tracking-wider text-gray-500">
             Événements
           </span>
-          {episodes.map((episode, index) => {
-            const braking = episode.first_aeb_t !== null
-            const severe = episode.peak_risk >= 3
-            return (
-              <button
-                key={`${episode.t_start}-${index}`}
-                type="button"
-                onClick={() => jumpToEpisode(episode)}
-                className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
-                  severe
-                    ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25'
-                    : 'border-orange-500/30 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20'
-                }`}
-                title={`${braking ? 'Freinage' : 'Alerte'} de ${formatSeconds(
-                  episode.t_start,
-                )} à ${formatSeconds(episode.t_end)}`}
-              >
-                {formatSeconds(episode.t_start)} · {braking ? 'freinage' : 'alerte'}
-              </button>
-            )
-          })}
+          {brakingEpisodes.map((episode, index) => (
+            <button
+              key={`${episode.t_start}-${index}`}
+              type="button"
+              onClick={() => jumpToEpisode(episode)}
+              className="rounded-lg border border-red-500/40 bg-red-500/15 px-2 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/25"
+              title={`Freinage de ${formatSeconds(episode.t_start)} à ${formatSeconds(
+                episode.t_end,
+              )}`}
+            >
+              {formatSeconds(episode.t_start)} · freinage
+            </button>
+          ))}
+          {alertCount > 0 && (
+            <span
+              className="rounded-lg border border-gray-700 bg-gray-800/40 px-2 py-1 text-[11px] text-gray-400"
+              title="Alertes de collision sans freinage"
+            >
+              + {alertCount} alerte{alertCount > 1 ? 's' : ''}
+            </span>
+          )}
         </div>
       )}
     </section>

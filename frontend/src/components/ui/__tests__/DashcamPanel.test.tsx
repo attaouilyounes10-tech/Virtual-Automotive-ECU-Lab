@@ -303,23 +303,33 @@ describe('DashcamPanel — cache réécrit', () => {
         source_unavailable: null,
       },
     })
-    const data = timeline(30, 1)
-    // Trames à 0,5 s : alerte de 8,0 à 8,5 s, freinage dès 9,0 s.
-    data.frames = data.frames.map((frame, index) =>
-      index >= 16 && index <= 20
-        ? { ...frame, risk: index >= 18 ? 3 : 2, aeb: index >= 18 }
-        : frame,
-    )
+    const data = timeline(60, 1)
+    // Trames à 0,5 s : alerte de 8,0 à 8,5 s puis freinage dès 9,0 s ;
+    // seconde alerte isolée à 25,0 s, sans freinage.
+    data.frames = data.frames.map((frame, index) => {
+      if (index >= 16 && index <= 20) {
+        return { ...frame, risk: index >= 18 ? 3 : 2, aeb: index >= 18 }
+      }
+      if (index === 50 || index === 51) return { ...frame, risk: 2 }
+      return frame
+    })
     mocks.getTimeline.mockResolvedValue({ status: 200, data })
     mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 1 } })
 
     render(<DashcamPanel />)
 
-    const button = await screen.findByRole('button', { name: /freinage/ })
+    // Seuls les freinages sont cliquables ; l'alerte isolée est comptée.
+    expect(
+      await screen.findByRole('button', { name: /freinage/ }),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /alerte/ }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByText(/\+ 1 alerte/)).toBeInTheDocument()
+
     const video = document.querySelector('video')
     expect(video).not.toBeNull()
-
-    fireEvent.click(button)
+    fireEvent.click(screen.getByRole('button', { name: /freinage/ }))
 
     expect(video!.currentTime).toBeCloseTo(7)
     expect(mocks.sync).toHaveBeenCalledWith(7)
