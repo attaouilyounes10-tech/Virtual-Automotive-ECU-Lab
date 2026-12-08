@@ -293,19 +293,18 @@ def _ensure() -> None:
     global _timeline
     _ensure_source()
     with _lock:
-        missing_source = _missing_source is not None
-        if not missing_source:
-            if _timeline is not None:
-                if _timeline_is_current():
-                    return
-                _timeline = None
-    if missing_source:
-        _release_vision()
-        return
-    _load_cache()
+        if (
+            _missing_source is None
+            and _timeline is not None
+            and _timeline_is_current()
+        ):
+            return
+        _timeline = None
+    if _missing_source is None:
+        _load_cache()
     with _lock:
-        loaded = _timeline is not None
-    if not loaded:
+        ready = _timeline is not None
+    if not ready:
         _release_vision()
 
 
