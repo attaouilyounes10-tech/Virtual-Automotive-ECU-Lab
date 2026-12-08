@@ -322,6 +322,10 @@ class SimulationEngine:
             self.vcu.reset_controller()
             self.vcu.target_speed_kmh = self.config['target_speed_kmh']
             self._apply_scenario_to_ecus()
+            # Sans tick de simulation (serveur à l'arrêt), la télémétrie
+            # continuerait sinon d'afficher le FCW et la distance de la
+            # dernière trame vidéo alors que l'ADAS les a effacés.
+            self._sync_vehicle_state_from_ecus()
             self._last_effective_throttle = 0.0
             self.vehicle_state['target_speed_kmh'] = self.config['target_speed_kmh']
             self.vehicle_state['driver_throttle_pct'] = self.config['throttle_position_pct']

@@ -103,6 +103,59 @@ def test_sync_applies_metrics_to_vcu_and_adas(
     assert engine.vehicle_state["fcw_active"] is True
 
 
+@pytest.mark.parametrize("breakage", ["missing", "stale"])
+def test_unusable_analysis_releases_vision_to_normal_physics(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path, breakage: str
+) -> None:
+    """Cache disparu ou périmé : plus de FCW ni de distance issus de la vidéo.
+
+    Régression : l'ADAS et le VCU gardaient la dernière trame appliquée, donc
+    un freinage d'urgence restait « actif » et la vitesse restait celle de la
+    vidéo alors que l'analyse qui la justifiait n'existait plus.
+    """
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    cache.write_text(json.dumps(_cache_for(video, timeline)), encoding="utf-8")
+
+    engine = get_simulation_engine()
+    engine.enable_vision_mode(False)
+    engine.configure(target_speed_kmh=60.0, throttle_position_pct=20.0)
+
+    applied = client.post("/api/vision/sync", json={"t": 10.1})
+    assert applied.status_code == 200, applied.text
+    assert engine.vision_mode is True
+    assert engine.vcu.vehicle_speed_kmh == 100.0
+    assert engine.adas.fcw_active is True
+    assert engine.adas.obstacle_distance_m == 40.0
+
+    if breakage == "missing":
+        cache.unlink()
+    else:
+        cache.write_text(
+            json.dumps(_cache_for(video, timeline, fingerprint="0" * 40)),
+            encoding="utf-8",
+        )
+
+    released = client.post("/api/vision/sync", json={"t": 10.1})
+    assert released.status_code == 202, released.text
+
+    assert engine.vision_mode is False
+    assert engine._vision_frame is None
+    assert engine.adas.fcw_active is False
+    assert engine.adas.obstacle_detected is False
+    assert engine.adas.aeb_active is False
+    assert engine.vcu.target_speed_kmh == 60.0
+    assert engine.vehicle_state["vision_mode"] is False
+    # Ce que la télémétrie expose doit être effacé aussi, sans attendre un tick
+    # de simulation (le serveur n'en produit pas quand elle est à l'arrêt).
+    assert engine.vehicle_state["fcw_active"] is False
+    assert engine.vehicle_state["aeb_active"] is False
+    assert engine.vehicle_state["obstacle_detected"] is False
+
+
 def test_missing_cache_returns_the_cli_command_instead_of_analyzing(
     client: TestClient, monkeypatch, tmp_path: Path
 ) -> None:

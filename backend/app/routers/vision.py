@@ -270,24 +270,43 @@ def _load_cache() -> bool:
         return True
 
 
+def _release_vision() -> None:
+    """Sans analyse utilisable, le véhicule repasse sur la physique normale.
+
+    `enable_vision_mode(False)` restaure la consigne du scénario et efface
+    l'état ADAS issu de la vidéo (FCW, distance, TTC) ; sans cela la dernière
+    trame appliquée continuait à piloter le véhicule alors que le cache qui la
+    justifiait n'existe plus. Idempotent, donc appelable à chaque requête.
+    """
+    get_simulation_engine().enable_vision_mode(False)
+
+
 def _ensure() -> None:
     """Résout la source et charge son cache ; n'analyse jamais.
 
     Le verrou est acquis séparément par chaque étape, et non tenu sur
     l'ensemble de l'appel : la résolution de la source et la lecture du cache
     ne verrouillent pas les deux d'un seul tenant. Sans cache utilisable,
-    `_load_cache` laisse l'état sur `analysis_required`.
+    `_load_cache` laisse l'état sur `analysis_required` et la vision est
+    relâchée.
     """
     global _timeline
     _ensure_source()
     with _lock:
-        if _missing_source is not None:
-            return
-        if _timeline is not None:
-            if _timeline_is_current():
-                return
-            _timeline = None
+        missing_source = _missing_source is not None
+        if not missing_source:
+            if _timeline is not None:
+                if _timeline_is_current():
+                    return
+                _timeline = None
+    if missing_source:
+        _release_vision()
+        return
     _load_cache()
+    with _lock:
+        loaded = _timeline is not None
+    if not loaded:
+        _release_vision()
 
 
 def _config_payload() -> dict[str, Any]:
