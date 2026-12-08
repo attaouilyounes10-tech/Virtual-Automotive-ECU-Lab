@@ -18,6 +18,8 @@ export interface VisionFrame {
   t: number
   detections: VisionDetection[]
   speed_kmh: number
+  // Absent des caches écrits avant l'ajout du contrôle : validité inconnue.
+  speed_valid?: boolean
   lead: VisionLead | null
   lead_distance_m: number | null
   relative_speed_mps: number

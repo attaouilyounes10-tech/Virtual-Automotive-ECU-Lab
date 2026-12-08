@@ -470,11 +470,23 @@ def _dash_sample(gray: np.ndarray) -> float:
     return float(np.mean(values)) if values else 0.0
 
 
-def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarray]:
+# Au-delà de cet écart à une fenêtre réellement mesurée, la vitesse affichée
+# n'est plus qu'une interpolation, ou l'extrapolation de repli.
+SPEED_VALID_MAX_GAP_S = 2.5
+
+
+def _speed_series(
+    signal: np.ndarray, fps: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Estimate speed from the dash period over sliding 8 s windows.
 
     Only periods >= 0.30 s are considered, which rejects the camera-vibration
     harmonic and keeps the 3 m + 10 m motorway pattern.
+
+    Returns (times, speeds, valid_times). `valid_times` ne contient que les
+    fenêtres qui ont réellement produit une mesure : `times` porte aussi la
+    valeur de repli quand il n'y en a aucune, pour que l'appelant puisse
+    signaler les trames qui ne font que l'afficher.
     """
     win = int(fps * 8)
     times: list[float] = []
@@ -506,14 +518,32 @@ def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarra
             speeds.append(speed)
 
     if not speeds:
-        return np.array([0.0]), np.array([90.0])
+        return np.array([0.0]), np.array([90.0]), np.array([], dtype=float)
 
     # Median smoothing over neighbouring windows.
     smoothed = []
     for index in range(len(speeds)):
         window = speeds[max(0, index - 2):index + 3]
         smoothed.append(float(np.median(window)))
-    return np.array(times), np.array(smoothed)
+    return np.array(times), np.array(smoothed), np.array(times)
+
+
+def _speed_is_valid(t: float, valid_times: np.ndarray) -> bool:
+    """La vitesse de cette trame vient-elle d'une fenêtre réellement mesurée ?
+
+    `np.interp` extrapole aux extrémités et comble les fenêtres manquantes :
+    sans ce contrôle, la valeur de repli serait présentée comme une mesure.
+    """
+    if len(valid_times) == 0:
+        return False
+    if t < valid_times[0] or t > valid_times[-1]:
+        return False
+    index = int(np.searchsorted(valid_times, t))
+    # `float()` : un scalaire NumPy produirait un `np.bool_`, que `json.dumps`
+    # refuse au moment d'écrire le cache.
+    before = float(valid_times[max(0, index - 1)])
+    after = float(valid_times[min(len(valid_times) - 1, index)])
+    return min(t - before, after - t) <= SPEED_VALID_MAX_GAP_S
 
 
 def _distance_m(detection: dict[str, Any]) -> float | None:
@@ -609,7 +639,7 @@ def analyze(
 
     if stage_cb:
         stage_cb("speed")
-    speed_t, speed_v = _speed_series(
+    speed_t, speed_v, speed_valid_t = _speed_series(
         np.array(dash_signal, dtype=np.float32), source_fps
     )
 
@@ -626,6 +656,7 @@ def analyze(
         speed = float(np.interp(frame["t"], speed_t, speed_v))
         speed = round(max(0.0, min(220.0, speed)), 1)
         frame["speed_kmh"] = speed
+        frame["speed_valid"] = _speed_is_valid(frame["t"], speed_valid_t)
         max_speed = max(max_speed, speed)
 
         lead = _select_lead(frame["detections"])

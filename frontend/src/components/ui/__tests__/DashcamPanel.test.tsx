@@ -215,6 +215,7 @@ describe('DashcamPanel — cache réécrit', () => {
       t: index * 0.5,
       detections: [],
       speed_kmh: 90,
+      speed_valid: true,
       lead: null,
       lead_distance_m: null,
       relative_speed_mps: 0,
@@ -293,6 +294,29 @@ describe('DashcamPanel — cache réécrit', () => {
     // La timeline du cache disparu ne doit plus rester affichée.
     expect(screen.queryByText('2 images analysées')).not.toBeInTheDocument()
   }, 15000)
+
+  it('signale une vitesse estimée douteuse', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    const data = timeline(2, 1)
+    data.frames = data.frames.map((frame, index) =>
+      index === 0 ? { ...frame, speed_valid: false } : frame,
+    )
+    mocks.getTimeline.mockResolvedValue({ status: 200, data })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 1 } })
+
+    render(<DashcamPanel />)
+
+    expect(
+      await screen.findByText(/Vitesse estimée peu fiable/),
+    ).toBeInTheDocument()
+  })
 
   it('saute un peu avant le premier AEB de l’épisode cliqué', async () => {
     mocks.getConfig.mockResolvedValue({

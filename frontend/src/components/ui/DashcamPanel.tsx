@@ -827,6 +827,14 @@ export default function DashcamPanel() {
             />
           </div>
 
+          {frame?.speed_valid === false && (
+            <p className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+              Vitesse estimée peu fiable : bandes de voie non mesurées à cet
+              instant.
+            </p>
+          )}
+
           <div className={`rounded-xl border p-3 ${risk.bg}`}>
             <div className="flex items-center justify-between">
               <span className="text-[10px] text-gray-400 uppercase tracking-wider">

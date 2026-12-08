@@ -58,9 +58,7 @@ describe('riskEpisodes', () => {
       frame(2),
     ])
 
-    expect(episodes).toEqual([
-      { t_start: 1, t_end: 1.5, peak_risk: 2, first_aeb_t: null },
-    ])
+    expect(episodes).toEqual([{ t_start: 1, t_end: 1.5, first_aeb_t: null }])
   })
 
   it('sépare deux épisodes éloignés de plus de 1,5 s', () => {
@@ -83,22 +81,12 @@ describe('riskEpisodes', () => {
     ])
 
     expect(episodes).toHaveLength(1)
-    expect(episodes[0]).toMatchObject({
-      t_start: 8,
-      t_end: 9.5,
-      peak_risk: 3,
-      first_aeb_t: 9,
-    })
+    expect(episodes[0]).toMatchObject({ t_start: 8, t_end: 9.5, first_aeb_t: 9 })
   })
 })
 
 describe('episodeSeekTime', () => {
-  const episode = {
-    t_start: 8,
-    t_end: 10,
-    peak_risk: 3,
-    first_aeb_t: 9,
-  }
+  const episode = { t_start: 8, t_end: 10, first_aeb_t: 9 }
 
   it('démarre deux secondes avant le premier AEB', () => {
     expect(episodeSeekTime(episode)).toBe(7)

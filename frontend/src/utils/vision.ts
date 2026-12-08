@@ -31,7 +31,6 @@ export function nearestFrame<T extends { t: number }>(
 export interface RiskEpisode {
   t_start: number
   t_end: number
-  peak_risk: number
   first_aeb_t: number | null
 }
 
@@ -58,7 +57,6 @@ export function riskEpisodes(frames: readonly VisionFrame[]): RiskEpisode[] {
     episodes.push({
       t_start: active[0].t,
       t_end: active[active.length - 1].t,
-      peak_risk: Math.max(...active.map((frame) => frame.risk)),
       first_aeb_t: first_aeb ? first_aeb.t : null,
     })
     active = []
