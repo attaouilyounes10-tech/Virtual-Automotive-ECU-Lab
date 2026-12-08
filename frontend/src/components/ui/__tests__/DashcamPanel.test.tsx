@@ -330,6 +330,75 @@ describe('DashcamPanel — cache réécrit', () => {
     expect(screen.queryByText(/117\.0/)).not.toBeInTheDocument()
   })
 
+  it('oublie la vitesse appliquée quand une nouvelle timeline arrive', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline
+      .mockResolvedValueOnce({ status: 200, data: timeline(2, 1) })
+      .mockResolvedValue({ status: 200, data: timeline(3, 2) })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 2 } })
+    mocks.sync.mockResolvedValue({
+      data: { speed_kmh: 63.8, speed_valid: false, speed_held: true },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('2 images analysées')).toBeInTheDocument()
+    fireEvent.timeUpdate(document.querySelector('video')!)
+    expect(await screen.findByText('Vitesse maintenue')).toBeInTheDocument()
+
+    // La CLI a réécrit le cache : la valeur de l'ancienne analyse disparaît.
+    expect(
+      await screen.findByText('3 images analysées', {}, { timeout: 8000 }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Vitesse maintenue')).not.toBeInTheDocument()
+    expect(screen.queryByText(/63\.8/)).not.toBeInTheDocument()
+    expect(screen.getAllByText(/90\.0/).length).toBeGreaterThan(0)
+  }, 15000)
+
+  it("oublie la vitesse appliquée quand on change de source", async () => {
+    const config = {
+      video: { filename: 'clip.mp4' },
+      videos: [{ filename: 'clip.mp4' }, { filename: 'autre.mp4' }],
+      model: { ready: true },
+      source_unavailable: null,
+    }
+    mocks.getConfig.mockResolvedValue({ data: config })
+    mocks.setSource.mockResolvedValue({
+      data: { ...config, video: { filename: 'autre.mp4' } },
+    })
+    mocks.getTimeline
+      .mockResolvedValueOnce({ status: 200, data: timeline(2, 1) })
+      .mockResolvedValue({ status: 200, data: timeline(3, 2) })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 2 } })
+    mocks.sync.mockResolvedValue({
+      data: { speed_kmh: 63.8, speed_valid: false, speed_held: true },
+    })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('2 images analysées')).toBeInTheDocument()
+    fireEvent.timeUpdate(document.querySelector('video')!)
+    expect(await screen.findByText('Vitesse maintenue')).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Vidéo source'), {
+      target: { value: 'autre.mp4' },
+    })
+
+    expect(mocks.setSource).toHaveBeenCalledWith('autre.mp4')
+    expect(
+      await screen.findByText('3 images analysées', {}, { timeout: 8000 }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Vitesse maintenue')).not.toBeInTheDocument()
+    expect(screen.queryByText(/63\.8/)).not.toBeInTheDocument()
+  }, 15000)
+
   it('signale une vitesse estimée douteuse', async () => {
     mocks.getConfig.mockResolvedValue({
       data: {

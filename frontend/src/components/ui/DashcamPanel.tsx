@@ -186,11 +186,13 @@ export default function DashcamPanel() {
   const [timeline, setTimeline] = useState<VisionTimeline | null>(null)
   const [status, setStatus] = useState<VisionStatus | null>(null)
   const [frame, setFrame] = useState<VisionFrame | null>(null)
-  // Vitesse réellement appliquée au VCU par `/vision/sync` : elle peut être
-  // maintenue depuis la dernière mesure quand la trame n'en donne pas.
+  // Vitesse réellement appliquée au VCU par `/vision/sync`, rangée avec la
+  // timeline qui l'a produite : changer de source ou recharger l'analyse
+  // invalide la valeur sans avoir à la remettre à zéro partout.
   const [appliedSpeed, setAppliedSpeed] = useState<{
     speed_kmh: number
     speed_held: boolean
+    timeline: VisionTimeline
   } | null>(null)
   const [config, setConfig] = useState<VisionConfig | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -231,7 +233,6 @@ export default function DashcamPanel() {
     setSourceUnavailable(null)
     setTimeline(null)
     setFrame(null)
-    setAppliedSpeed(null)
     setPlaying(false)
     setAutoplayBlocked(false)
     setStatus(null)
@@ -387,7 +388,8 @@ export default function DashcamPanel() {
           if (typeof data?.speed_kmh !== 'number') return
           setAppliedSpeed({
             speed_kmh: data.speed_kmh,
-            speed_held: Boolean(data.speed_held),
+            speed_held: data.speed_held === true,
+            timeline,
           })
         })
         .catch(() => undefined)
@@ -634,8 +636,9 @@ export default function DashcamPanel() {
   // Le VCU suit la vitesse appliquée, pas celle de la trame : on affiche la
   // même valeur que lui, avec la mention « maintenue » quand elle vient d'une
   // mesure antérieure.
-  const shownSpeed = appliedSpeed?.speed_kmh ?? frame?.speed_kmh
-  const speedHeld = appliedSpeed?.speed_held === true
+  const applied = appliedSpeed?.timeline === timeline ? appliedSpeed : null
+  const shownSpeed = applied?.speed_kmh ?? frame?.speed_kmh
+  const speedHeld = applied?.speed_held === true
   const detectionCount = frame?.detections.length ?? 0
   // Seuls les freinages méritent un saut ; les alertes sans AEB sont comptées.
   const brakingEpisodes = episodes.filter(
