@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 import sys
 import threading
@@ -38,6 +39,35 @@ logger = logging.getLogger(__name__)
 
 
 _model_lock = threading.Lock()
+
+
+def video_identity(path: Path) -> dict[str, int] | None:
+    """Taille et mtime (ns) de la vidéo : ce que son nom seul ne dit pas.
+
+    Un fichier remplacé sous le même nom produirait sinon une timeline
+    périmée servie comme valide par le routeur vision.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return {"size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def write_cache_atomic(path: Path, payload: str) -> None:
+    """Écrit le cache via un temporaire renommé : jamais de fichier tronqué.
+
+    Une analyse dure plusieurs minutes ; l'interrompre (Ctrl-C, arrêt du
+    processus) ne doit pas laisser un JSON partiel que le serveur rejetterait
+    et qui obligerait à tout réanalyser.
+    """
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(payload, encoding="utf-8")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 # Constants (PROJECT_ROOT, DEFAULT_MODEL, ...) come from backend.app.vision.config.
 
@@ -621,6 +651,7 @@ def analyze(
             "duration_s": round(duration_s, 2),
             "source_fps": source_fps,
             "analysis_fps": round(source_fps / det_step, 2),
+            **(video_identity(video_path) or {}),
         },
         "model": f"yolov8{YOLO_MODEL}",
         "frames": frames,
@@ -635,8 +666,8 @@ def analyze(
     }
 
     if output_path is not None:
-        output_path.write_text(
-            json.dumps(result, separators=(",", ":")), encoding="utf-8"
+        write_cache_atomic(
+            output_path, json.dumps(result, separators=(",", ":"))
         )
     if progress_cb:
         progress_cb(1.0)

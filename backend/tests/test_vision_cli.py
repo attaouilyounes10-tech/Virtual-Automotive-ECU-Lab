@@ -39,6 +39,7 @@ def _fake_timeline(video: Path) -> dict:
             "duration_s": 2.0,
             "source_fps": 30.0,
             "analysis_fps": 6.0,
+            **(analyzer.video_identity(video) or {}),
         },
         "frames": [
             {"t": 0.0, "risk": 0, "speed_kmh": 90.0},

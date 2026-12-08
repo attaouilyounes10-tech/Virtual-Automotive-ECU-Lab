@@ -192,6 +192,14 @@ def _timeline_matches_source(data: Any) -> bool:
         and isinstance(video.get("url"), str)
     ):
         return False
+    # Le nom ne suffit pas : une vidéo remplacée sous le même nom doit
+    # invalider l'analyse, sinon le véhicule roulerait sur des détections qui
+    # ne décrivent plus l'image.
+    identity = analyzer.video_identity(_video_path)
+    if identity is None or (
+        video.get("size_bytes"), video.get("mtime_ns")
+    ) != (identity["size_bytes"], identity["mtime_ns"]):
+        return False
     # La recherche binaire de trame suppose une timeline triée : un cache
     # incohérent doit être réanalysé plutôt que servir une mauvaise image.
     try:
@@ -226,6 +234,14 @@ def _timeline_is_current() -> bool:
         return False
     video = _timeline.get("video")
     if not isinstance(video, dict) or video.get("filename") != _video_path.name:
+        return False
+    # La vidéo peut aussi être remplacée sans que le cache bouge : un `stat`
+    # de plus sur le chemin chaud reste O(1) et évite de servir une analyse
+    # d'une autre vidéo.
+    identity = analyzer.video_identity(_video_path)
+    if identity is None or (
+        video.get("size_bytes"), video.get("mtime_ns")
+    ) != (identity["size_bytes"], identity["mtime_ns"]):
         return False
     return _cache_mtime() == _timeline_mtime
 

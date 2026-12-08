@@ -65,6 +65,15 @@ def timeline() -> dict:
     }
 
 
+def _cache_for(video: Path, timeline: dict, *, fingerprint: str | None = None) -> dict:
+    """Timeline telle que la CLI l'écrit : empreinte et identité de la vidéo."""
+    return {
+        **timeline,
+        "config_fingerprint": fingerprint or analyzer.analysis_fingerprint(),
+        "video": {**timeline["video"], **(analyzer.video_identity(video) or {})},
+    }
+
+
 def test_sync_applies_metrics_to_vcu_and_adas(
     client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
 ) -> None:
@@ -72,7 +81,7 @@ def test_sync_applies_metrics_to_vcu_and_adas(
     video.write_bytes(b"video")
     monkeypatch.setattr(vision, "_video_path", video)
     monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
-    monkeypatch.setattr(vision, "_timeline", timeline)
+    monkeypatch.setattr(vision, "_timeline", _cache_for(video, timeline))
     response = client.post("/api/vision/sync", json={"t": 10.1})
     assert response.status_code == 200, response.text
     assert response.json()["applied_t"] == 10.0
@@ -127,10 +136,10 @@ def test_reanalyze_endpoint_only_invalidates_the_cache(
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"video")
     cache = video.with_suffix(".analysis.json")
-    cache.write_text(json.dumps({**timeline, "config_fingerprint": "0" * 40}), "utf-8")
+    cache.write_text(json.dumps(_cache_for(video, timeline, fingerprint="0" * 40)), "utf-8")
     monkeypatch.setattr(vision, "_video_path", video)
     monkeypatch.setattr(vision, "_cache_path", cache)
-    monkeypatch.setattr(vision, "_timeline", timeline)
+    monkeypatch.setattr(vision, "_timeline", _cache_for(video, timeline))
     monkeypatch.setattr(
         analyzer, "analyze", lambda *a, **k: pytest.fail("analyse serveur interdite")
     )
@@ -151,7 +160,7 @@ def test_mode_toggle_restores_physics(
     video.write_bytes(b"video")
     monkeypatch.setattr(vision, "_video_path", video)
     monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
-    monkeypatch.setattr(vision, "_timeline", timeline)
+    monkeypatch.setattr(vision, "_timeline", _cache_for(video, timeline))
     engine = get_simulation_engine()
     engine.configure(target_speed_kmh=60.0, throttle_position_pct=20.0)
 
@@ -208,15 +217,16 @@ def test_timeline_must_be_sorted_and_numeric(
     video.write_bytes(b"video")
     monkeypatch.setattr(vision, "_video_path", video)
 
-    assert vision._timeline_matches_source(timeline) is True
+    base = _cache_for(video, timeline)
+    assert vision._timeline_matches_source(base) is True
 
     unsorted = {
-        **timeline,
-        "frames": [timeline["frames"][1], timeline["frames"][0]],
+        **base,
+        "frames": [base["frames"][1], base["frames"][0]],
     }
     assert vision._timeline_matches_source(unsorted) is False
 
-    malformed = {**timeline, "frames": [{"t": "pas un nombre"}]}
+    malformed = {**base, "frames": [{"t": "pas un nombre"}]}
     assert vision._timeline_matches_source(malformed) is False
 
 
@@ -236,7 +246,7 @@ def test_cache_with_stale_config_fingerprint_is_rejected(
     monkeypatch.setattr(vision, "_cache_path", cache)
     monkeypatch.setattr(vision, "_timeline", None)
 
-    stale = {**timeline, "config_fingerprint": "0" * 40}
+    stale = _cache_for(video, timeline, fingerprint="0" * 40)
     cache.write_text(json.dumps(stale), encoding="utf-8")
 
     assert vision._load_cache() is False
@@ -244,7 +254,7 @@ def test_cache_with_stale_config_fingerprint_is_rejected(
     # Le serveur n'analyse plus : le cache périmé mène à la commande CLI.
     assert vision._state["status"] == "analysis_required"
 
-    current = {**timeline, "config_fingerprint": analyzer.analysis_fingerprint()}
+    current = _cache_for(video, timeline)
     cache.write_text(json.dumps(current), encoding="utf-8")
 
     assert vision._load_cache() is True
@@ -263,14 +273,11 @@ def test_rewritten_cache_is_reloaded_without_restart(
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"video")
     cache = video.with_suffix(".analysis.json")
-    fingerprint = analyzer.analysis_fingerprint()
     monkeypatch.setattr(vision, "_video_path", video)
     monkeypatch.setattr(vision, "_cache_path", cache)
     monkeypatch.setattr(vision, "_timeline", None)
 
-    cache.write_text(
-        json.dumps({**timeline, "config_fingerprint": fingerprint}), encoding="utf-8"
-    )
+    cache.write_text(json.dumps(_cache_for(video, timeline)), encoding="utf-8")
     first = client.get("/api/vision/timeline")
     assert first.status_code == 200, first.text
     assert [frame["risk"] for frame in first.json()["frames"]] == [2, 1]
@@ -278,8 +285,7 @@ def test_rewritten_cache_is_reloaded_without_restart(
     assert first_mtime == first.json()["cache_mtime"]
 
     updated = {
-        **timeline,
-        "config_fingerprint": fingerprint,
+        **_cache_for(video, timeline),
         "frames": [_frame(0.0, 60.0, 12.0, 3), _frame(0.5, 61.0, 10.0, 3)],
     }
     time.sleep(0.05)  # mtime distincte : la CLI vient de réécrire le cache
@@ -293,6 +299,40 @@ def test_rewritten_cache_is_reloaded_without_restart(
         "mtime": second.json()["cache_mtime"]
     }
     assert second.json()["cache_mtime"] != first_mtime
+
+
+def test_cache_is_rejected_when_the_video_changes_under_the_same_name(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    """Remplacer un fichier sous le même nom doit invalider son cache.
+
+    La timeline ne dépendait que du nom : réécrire `clip.mp4` avec une autre
+    vidéo servait les détections de l'ancienne, et le véhicule roulait sur des
+    mesures qui ne décrivaient plus l'image.
+    """
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    cache.write_text(json.dumps(_cache_for(video, timeline)), encoding="utf-8")
+
+    assert client.get("/api/vision/timeline").status_code == 200
+
+    video.write_bytes(b"une autre video, plus longue")
+    replaced = client.get("/api/vision/timeline")
+    assert replaced.status_code == 202, replaced.text
+    assert replaced.json()["status"] == "analysis_required"
+    assert vision._timeline is None
+
+    # Même contenu, même taille : seule la mtime a changé, et cela suffit.
+    cache.write_text(json.dumps(_cache_for(video, timeline)), encoding="utf-8")
+    assert client.get("/api/vision/timeline").status_code == 200
+    time.sleep(0.05)
+    video.write_bytes(b"une autre video, plus longue")
+    rewritten = client.get("/api/vision/timeline")
+    assert rewritten.status_code == 202, rewritten.text
+    assert rewritten.json()["status"] == "analysis_required"
 
 
 def test_enabling_vision_mode_requires_a_ready_timeline(
@@ -318,7 +358,7 @@ def test_deleted_active_source_clears_timeline_and_reports_unavailable(
     monkeypatch.setattr(vision, "MEDIA_DIR", tmp_path)
     monkeypatch.setattr(vision, "_video_path", video)
     monkeypatch.setattr(vision, "_cache_path", video.with_suffix(".analysis.json"))
-    monkeypatch.setattr(vision, "_timeline", timeline)
+    monkeypatch.setattr(vision, "_timeline", _cache_for(video, timeline))
 
     assert client.get("/api/vision/timeline").status_code == 200
 
