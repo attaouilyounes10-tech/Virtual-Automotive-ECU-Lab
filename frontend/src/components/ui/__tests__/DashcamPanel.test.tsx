@@ -220,4 +220,45 @@ describe('DashcamPanel — cache réécrit', () => {
     // La timeline du cache disparu ne doit plus rester affichée.
     expect(screen.queryByText('2 images analysées')).not.toBeInTheDocument()
   }, 15000)
+
+  it('affiche la progression de la CLI puis recharge la timeline', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    mocks.getTimeline
+      .mockResolvedValueOnce({
+        status: 202,
+        data: {
+          status: 'analysis_required',
+          reason: 'missing',
+          error: null,
+          filename: 'clip.mp4',
+          command: 'python -m backend.app.vision.cli clip.mp4',
+        },
+      })
+      .mockResolvedValue({ status: 200, data: timeline(2, 5) })
+    mocks.getCacheState
+      .mockResolvedValueOnce({
+        status: 200,
+        data: { mtime: null, analysis: { progress: 0.42 } },
+      })
+      .mockResolvedValue({ status: 200, data: { mtime: 5 } })
+
+    render(<DashcamPanel />)
+
+    expect(await screen.findByText('Analyse vidéo requise')).toBeInTheDocument()
+    expect(
+      await screen.findByText(/42 %/, {}, { timeout: 6000 }),
+    ).toBeInTheDocument()
+    // Le cache apparaît : la sonde déclenche le rechargement, la barre s'efface.
+    expect(
+      await screen.findByText('2 images analysées', {}, { timeout: 8000 }),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Analyse en cours/)).not.toBeInTheDocument()
+  }, 20000)
 })

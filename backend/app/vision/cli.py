@@ -17,7 +17,9 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
 
@@ -117,19 +119,60 @@ def cache_is_current(video: Path) -> bool:
     return data.get("config_fingerprint") == analyzer.analysis_fingerprint()
 
 
+def progress_tracker(path: Path) -> Callable[[float], None]:
+    """Publie l'avancement de l'analyse pour le panneau dashcam.
+
+    Fichier d'état lu par `/api/vision/cache` : il est écrit à chaque
+    pourcentage et supprimé à la fin de l'analyse. Un fichier trop ancien est
+    ignoré par le routeur (analyse interrompue).
+    """
+    started = time.time()
+    last = -1
+
+    def report(value: float) -> None:
+        nonlocal last
+        percent = min(100, int(value * 100))
+        if percent == last:
+            return
+        last = percent
+        payload = {
+            "progress": round(min(1.0, max(0.0, value)), 4),
+            "started": started,
+            "updated": time.time(),
+            "pid": os.getpid(),
+        }
+        try:
+            analyzer.write_cache_atomic(path, json.dumps(payload))
+        except OSError:
+            pass  # le suivi ne doit jamais faire échouer l'analyse
+
+    return report
+
+
 def analyze_video(video: Path, report: Callable[[float], None] | None) -> bool:
     """Analyse une vidéo et écrit son cache ; False si l'analyse a échoué."""
     cache = cache_path_for(video)
+    progress_path = analyzer.progress_path_for(cache)
+    trackers = [progress_tracker(progress_path)]
+    if report is not None:
+        trackers.append(report)
+
+    def publish(value: float) -> None:
+        for tracker in trackers:
+            tracker(value)
+
     if report is not None:
         print(f"Analyse de {video.name}…", file=sys.stderr)
 
     try:
-        timeline = analyzer.analyze(video, cache, progress_cb=report)
+        timeline = analyzer.analyze(video, cache, progress_cb=publish)
     except Exception as error:  # modèle manquant, vidéo illisible, etc.
         if report is not None:
             print(file=sys.stderr)  # termine la ligne de progression
         print(f"Échec de l'analyse : {error}", file=sys.stderr)
         return False
+    finally:
+        progress_path.unlink(missing_ok=True)
     if report is not None:
         print(file=sys.stderr)
 

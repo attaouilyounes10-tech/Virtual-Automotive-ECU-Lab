@@ -85,6 +85,38 @@ def test_cli_writes_a_cache_the_router_reloads(
     assert [frame["risk"] for frame in vision._timeline["frames"]] == [0, 3]
 
 
+def test_cli_publishes_its_progress_while_analyzing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Le panneau lit l'avancement via `/api/vision/cache`."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    seen: list[float] = []
+
+    def fake_analyze(
+        video_path: Path,
+        output_path: Path | None = None,
+        progress_cb=None,
+        **kwargs,
+    ) -> dict:
+        assert output_path is not None and progress_cb is not None
+        progress_path = analyzer.progress_path_for(output_path)
+        progress_cb(0.4)
+        seen.append(json.loads(progress_path.read_text(encoding="utf-8"))["progress"])
+        progress_cb(0.404)  # même pour cent : pas de réécriture supplémentaire
+        seen.append(json.loads(progress_path.read_text(encoding="utf-8"))["progress"])
+        timeline = _fake_timeline(video_path)
+        output_path.write_text(json.dumps(timeline), encoding="utf-8")
+        return timeline
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+
+    assert cli.main([str(video), "--quiet"]) == 0
+    assert seen == [0.4, 0.4]
+    # À la fin, plus de fichier d'état : le panneau ne garde pas une barre figée.
+    assert not analyzer.progress_path_for(cli.cache_path_for(video)).exists()
+
+
 def test_all_reanalyzes_only_the_caches_that_do_not_match(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:

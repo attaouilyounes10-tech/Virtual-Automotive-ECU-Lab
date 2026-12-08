@@ -51,8 +51,15 @@ export interface VisionTimeline {
   cache_mtime?: number | null
 }
 
+export interface VisionAnalysisProgress {
+  progress: number
+  started?: number | null
+}
+
 export interface VisionCacheState {
   mtime: number | null
+  // Présent uniquement pendant une analyse CLI sur la source active.
+  analysis?: VisionAnalysisProgress | null
 }
 
 export type VisionAnalysisStatus =

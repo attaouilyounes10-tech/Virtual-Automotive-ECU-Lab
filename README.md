@@ -114,6 +114,11 @@ La réponse 202 précise aussi `reason` : `missing` (aucun cache), `outdated`
 remplacé sous le même nom), `source_changed`, `config_changed` (réglages de
 perception modifiés), `invalid` ou `unreadable`. Le panneau adapte son message.
 
+Pendant l'analyse, la CLI publie son avancement dans `<cache>.progress` :
+`/api/vision/cache` le renvoie sous `analysis.progress` et le panneau affiche
+une barre de progression. Le fichier est supprimé à la fin de l'analyse et
+ignoré au-delà de 30 s, pour ne pas figer une barre après une interruption.
+
 ```powershell
 .\.venv\Scripts\python.exe -m backend.app.vision.cli media/nuit-f36634a83a.mp4
 # nom de fichier seul : cherché dans media/

@@ -92,6 +92,14 @@ def cache_mismatch(data: Any, video_path: Path) -> str | None:
     return None
 
 
+PROGRESS_SUFFIX = ".progress"
+
+
+def progress_path_for(cache_path: Path) -> Path:
+    """Fichier d'état où la CLI publie sa progression pendant l'analyse."""
+    return cache_path.with_name(cache_path.name + PROGRESS_SUFFIX)
+
+
 def write_cache_atomic(path: Path, payload: str) -> None:
     """Écrit le cache via un temporaire renommé : jamais de fichier tronqué.
 

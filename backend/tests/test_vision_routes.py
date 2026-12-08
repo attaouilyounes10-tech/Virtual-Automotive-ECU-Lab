@@ -431,6 +431,42 @@ def test_analysis_required_reason_says_why_the_cache_is_unusable(
     assert reason() == "video_changed"
 
 
+def test_cache_probe_reports_the_cli_progress(
+    client: TestClient, monkeypatch, timeline: dict, tmp_path: Path
+) -> None:
+    """Pendant l'analyse, la sonde porte l'avancement publié par la CLI."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    cache = video.with_suffix(".analysis.json")
+    monkeypatch.setattr(vision, "_video_path", video)
+    monkeypatch.setattr(vision, "_cache_path", cache)
+    cache.write_text(json.dumps(_cache_for(video, timeline)), encoding="utf-8")
+
+    # Sans analyse en cours, la réponse reste minimale.
+    assert "analysis" not in client.get("/api/vision/cache").json()
+
+    progress_file = analyzer.progress_path_for(cache)
+    progress_file.write_text(
+        json.dumps({"progress": 0.42, "updated": time.time()}), encoding="utf-8"
+    )
+    assert client.get("/api/vision/cache").json()["analysis"]["progress"] == 0.42
+
+    # Fichier laissé par une CLI interrompue : ignoré.
+    progress_file.write_text(
+        json.dumps({"progress": 0.9, "updated": time.time() - 120}),
+        encoding="utf-8",
+    )
+    assert "analysis" not in client.get("/api/vision/cache").json()
+
+    # Fichier tronqué ou valeur absurde : ignorés aussi.
+    progress_file.write_text("{ tronqué", encoding="utf-8")
+    assert "analysis" not in client.get("/api/vision/cache").json()
+    progress_file.write_text(
+        json.dumps({"progress": 1.5, "updated": time.time()}), encoding="utf-8"
+    )
+    assert "analysis" not in client.get("/api/vision/cache").json()
+
+
 def test_enabling_vision_mode_requires_a_ready_timeline(
     client: TestClient, monkeypatch
 ) -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MEDIA_DIR = PROJECT_ROOT / "media"
 DEFAULT_VIDEO_NAME = "test.mp4"
 SOURCE_CONFIG_NAME = "vision_source.json"
+# Au-delà, le fichier de progression est celui d'une CLI interrompue.
+PROGRESS_TTL_S = 30.0
 
 # Protège tous les globaux qui suivent. Le verrou n'est acquis qu'une fois
 # par point d'entrée (routes, `_ensure`, `_job`) : les helpers qui
@@ -507,16 +510,47 @@ def vision_timeline():
     return {**timeline, "cache_mtime": mtime}
 
 
+def _analysis_progress() -> dict[str, Any] | None:
+    """Progression publiée par une CLI en cours, si son fichier est récent.
+
+    Le fichier d'état survit à une interruption : au-delà de `PROGRESS_TTL_S`
+    il est ignoré, sinon le panneau garderait une barre figée sur une analyse
+    qui n'a jamais abouti.
+    """
+    if _cache_path is None:
+        return None
+    path = analyzer.progress_path_for(_cache_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        progress = float(data["progress"])
+        updated = float(data["updated"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not 0.0 <= progress <= 1.0 or time.time() - updated > PROGRESS_TTL_S:
+        return None
+    return {"progress": progress, "started": data.get("started")}
+
+
 @router.get("/vision/cache")
 def vision_cache_state() -> dict[str, Any]:
-    """Version du cache actif, pour détecter une réanalyse hors serveur.
+    """Version du cache actif et progression d'une analyse CLI en cours.
 
     Réponse minuscule (pas la timeline) que le panneau dashcam sonde pendant
     la lecture : si la mtime diffère de celle de la timeline affichée, il
-    redemande la timeline complète.
+    redemande la timeline complète. `analysis` n'apparaît que lorsqu'une CLI
+    travaille sur la source active.
     """
     _ensure()
-    return {"mtime": _cache_mtime()}
+    payload: dict[str, Any] = {"mtime": _cache_mtime()}
+    progress = _analysis_progress()
+    if progress is not None:
+        payload["analysis"] = progress
+    return payload
 
 
 @router.post("/vision/analyze", response_model=None)

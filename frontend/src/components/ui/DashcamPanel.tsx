@@ -173,6 +173,7 @@ export default function DashcamPanel() {
   const [frame, setFrame] = useState<VisionFrame | null>(null)
   const [config, setConfig] = useState<VisionConfig | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [analysisProgress, setAnalysisProgress] = useState<number | null>(null)
   const [sourceUnavailable, setSourceUnavailable] = useState<{ filename: string } | null>(null)
   const [uploading, setUploading] = useState(false)
   const [playing, setPlaying] = useState(false)
@@ -237,6 +238,9 @@ export default function DashcamPanel() {
     // mtime du cache qui a produit la timeline affichée : une valeur
     // différente signifie que la CLI l'a réécrit pendant la lecture.
     let shownMtime: number | null = null
+    // mtime vu à l'entrée en `analysis_required` : un cache périmé existe
+    // déjà, il ne faut donc recharger que lorsque la CLI en écrit un autre.
+    let waitingMtime: number | null | undefined
 
     async function watch() {
       if (cancelled) return
@@ -254,6 +258,28 @@ export default function DashcamPanel() {
       }
     }
 
+    // Sans analyse utilisable, la commande CLI est affichée pendant des
+    // minutes : on sonde sa progression et on recharge dès qu'un cache neuf
+    // apparaît, plutôt que d'attendre la timeline suivante.
+    async function probeAnalysis() {
+      if (cancelled) return
+      try {
+        const { data } = await visionService.getCacheState()
+        if (cancelled) return
+        setAnalysisProgress(data.analysis?.progress ?? null)
+        if (waitingMtime === undefined) {
+          waitingMtime = data.mtime
+        } else if (data.mtime !== waitingMtime) {
+          waitingMtime = undefined
+          await poll()
+          return
+        }
+      } catch {
+        // Sonde injoignable : on réessaiera, la commande reste affichée.
+      }
+      if (!cancelled) timer = window.setTimeout(probeAnalysis, 2000)
+    }
+
     async function poll() {
       try {
         const response = await visionService.getTimeline()
@@ -269,6 +295,7 @@ export default function DashcamPanel() {
           setFrame(null)
           setPlaying(false)
           setLoadError(null)
+          setAnalysisProgress(null)
           return
         }
         if (pending.status === 'analysis_required') {
@@ -281,7 +308,8 @@ export default function DashcamPanel() {
           setFrame(null)
           setPlaying(false)
           shownMtime = null
-          timer = window.setTimeout(poll, 5000)
+          waitingMtime = undefined
+          timer = window.setTimeout(probeAnalysis, 2000)
           return
         }
         if (!('frames' in data)) {
@@ -293,6 +321,7 @@ export default function DashcamPanel() {
         setTimeline(next)
         shownMtime = next.cache_mtime ?? null
         setStatus({ status: 'ready', error: null })
+        setAnalysisProgress(null)
         setLoadError(null)
         retriedVideoError.current = false
         void refreshConfig()
@@ -497,6 +526,19 @@ export default function DashcamPanel() {
               plus YOLO : exécutez cette commande dans un terminal, le panneau se
               rechargera ensuite automatiquement.
             </p>
+            {analysisProgress !== null ? (
+              <div className="space-y-1">
+                <p className="text-xs text-gray-300">
+                  Analyse en cours… {Math.round(analysisProgress * 100)} %
+                </p>
+                <div className="h-1.5 overflow-hidden rounded-full bg-gray-800">
+                  <div
+                    className="h-full bg-gradient-to-r from-primary to-cyan-400 transition-all"
+                    style={{ width: `${Math.round(analysisProgress * 100)}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
             <code className="block break-all rounded-lg border border-gray-800 bg-gray-950 p-2 text-xs text-cyan-300">
               {status?.command ?? 'python -m backend.app.vision.cli <vidéo>'}
             </code>
