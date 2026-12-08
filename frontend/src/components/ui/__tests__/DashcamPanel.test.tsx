@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
@@ -293,6 +293,37 @@ describe('DashcamPanel — cache réécrit', () => {
     // La timeline du cache disparu ne doit plus rester affichée.
     expect(screen.queryByText('2 images analysées')).not.toBeInTheDocument()
   }, 15000)
+
+  it('saute un peu avant le premier AEB de l’épisode cliqué', async () => {
+    mocks.getConfig.mockResolvedValue({
+      data: {
+        video: { filename: 'clip.mp4' },
+        videos: [{ filename: 'clip.mp4' }],
+        model: { ready: true },
+        source_unavailable: null,
+      },
+    })
+    const data = timeline(30, 1)
+    // Trames à 0,5 s : alerte de 8,0 à 8,5 s, freinage dès 9,0 s.
+    data.frames = data.frames.map((frame, index) =>
+      index >= 16 && index <= 20
+        ? { ...frame, risk: index >= 18 ? 3 : 2, aeb: index >= 18 }
+        : frame,
+    )
+    mocks.getTimeline.mockResolvedValue({ status: 200, data })
+    mocks.getCacheState.mockResolvedValue({ status: 200, data: { mtime: 1 } })
+
+    render(<DashcamPanel />)
+
+    const button = await screen.findByRole('button', { name: /freinage/ })
+    const video = document.querySelector('video')
+    expect(video).not.toBeNull()
+
+    fireEvent.click(button)
+
+    expect(video!.currentTime).toBeCloseTo(7)
+    expect(mocks.sync).toHaveBeenCalledWith(7)
+  })
 
   it('affiche la progression de la CLI puis recharge la timeline', async () => {
     mocks.getConfig.mockResolvedValue({

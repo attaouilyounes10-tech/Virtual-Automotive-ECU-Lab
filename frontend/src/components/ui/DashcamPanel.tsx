@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Car, Gauge, Loader2, Play, Ruler, Timer, Upload, Video } from 'lucide-react'
 import { mediaService } from '../../services/mediaService'
 import { visionService } from '../../services/visionService'
 import { useVideoSource } from '../../contexts/VideoSourceContext'
 import { detectionColor } from '../../utils/risk'
-import { nearestFrame } from '../../utils/vision'
+import { episodeSeekTime, nearestFrame, riskEpisodes } from '../../utils/vision'
+import type { RiskEpisode } from '../../utils/vision'
 import type {
   VisionAnalysisProgress,
   VisionAnalysisReason,
@@ -63,6 +64,10 @@ const RISK_LEVELS = [
 
 function formatValue(value: number | null | undefined, digits = 1): string {
   return value === null || value === undefined ? '—' : value.toFixed(digits)
+}
+
+function formatSeconds(value: number): string {
+  return `${value.toFixed(1).replace('.', ',')} s`
 }
 
 // Rend la main à la physique : le backend cesse d'appliquer la dernière image.
@@ -372,6 +377,25 @@ export default function DashcamPanel() {
       visionService.sync(current).catch(() => undefined)
     },
     [timeline],
+  )
+
+  // Index des épisodes de risque, calculé depuis la timeline déjà chargée :
+  // aucun cache à régénérer, et il suit une réanalyse à chaud.
+  const episodes = useMemo(
+    () => (timeline ? riskEpisodes(timeline.frames) : []),
+    [timeline],
+  )
+
+  // Saut direct au freinage, un peu avant le premier AEB de l'épisode.
+  const jumpToEpisode = useCallback(
+    (episode: RiskEpisode) => {
+      const video = videoRef.current
+      if (!video) return
+      video.currentTime = episodeSeekTime(episode)
+      lastSync.current = -1
+      syncBackend(true)
+    },
+    [syncBackend],
   )
 
   useEffect(() => {
@@ -824,6 +848,36 @@ export default function DashcamPanel() {
           </p>
         </div>
       </div>
+
+      {episodes.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[10px] uppercase tracking-wider text-gray-500">
+            Événements
+          </span>
+          {episodes.map((episode, index) => {
+            const braking = episode.first_aeb_t !== null
+            return (
+              <button
+                key={`${episode.t_start}-${index}`}
+                type="button"
+                onClick={() => jumpToEpisode(episode)}
+                className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
+                  braking
+                    ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25'
+                    : 'border-orange-500/30 bg-orange-500/10 text-orange-300 hover:bg-orange-500/20'
+                }`}
+                title={
+                  braking
+                    ? 'Aller au freinage d’urgence'
+                    : 'Aller à l’alerte de collision'
+                }
+              >
+                {formatSeconds(episode.t_start)} · {braking ? 'freinage' : 'alerte'}
+              </button>
+            )
+          })}
+        </div>
+      )}
     </section>
   )
 }
