@@ -132,8 +132,10 @@ extrémités : sans contrôle, une valeur interpolée serait présentée comme u
 mesure. Chaque trame du cache porte donc `speed_valid`, faux quand aucune
 fenêtre mesurée n'est à moins de 2,5 s ou quand la trame sort de la plage
 mesurée. La valeur de repli reste 90 km/h, mais le panneau affiche « Vitesse
-estimée peu fiable » tant que la trame courante n'est pas valide. Un cache
-sans ce champ est `outdated` : `--all` le régénère.
+estimée peu fiable » tant que la trame courante n'est pas valide. Côté
+pilotage, `/vision/sync` conserve la dernière vitesse valide au lieu
+d'appliquer une interpolation, et publie `speed_valid` / `speed_held` dans la
+télémétrie. Un cache sans ce champ est `outdated` : `--all` le régénère.
 
 #### Événements de risque
 

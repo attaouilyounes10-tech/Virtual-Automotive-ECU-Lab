@@ -86,6 +86,8 @@ def test_sync_applies_metrics_to_vcu_and_adas(
     response = client.post("/api/vision/sync", json={"t": 10.1})
     assert response.status_code == 200, response.text
     assert response.json()["applied_t"] == 10.0
+    assert response.json()["speed_valid"] is True
+    assert response.json()["speed_held"] is False
 
     engine = get_simulation_engine()
     assert engine.vision_mode is True

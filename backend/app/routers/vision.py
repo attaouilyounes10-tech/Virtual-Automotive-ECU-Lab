@@ -488,6 +488,8 @@ def vision_sync(
         "vision_mode": engine.vision_mode,
         "applied_t": applied["t"],
         "speed_kmh": applied["speed_kmh"],
+        "speed_valid": applied["speed_valid"],
+        "speed_held": applied["speed_held"],
         "lead_distance_m": applied["lead_distance_m"],
         "risk": applied["risk"],
         "fcw": applied["fcw"],
