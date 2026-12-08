@@ -87,17 +87,16 @@ def cache_mismatch(data: Any, video_path: Path) -> str | None:
         identity["mtime_ns"],
     ):
         return "video_changed"
-    # Le pipeline publie la validité de la vitesse : un cache qui l'ignore ne
-    # permet plus de distinguer une mesure d'une interpolation.
-    if any(
-        not isinstance(frame, dict) or "speed_valid" not in frame
-        for frame in frames
-    ):
-        return "outdated"
-    # La recherche binaire de trame suppose une timeline triée : un cache
-    # incohérent doit être réanalysé plutôt que servir une mauvaise image.
+    # Un seul parcours : un cache d'ancien format (sans validité de vitesse)
+    # est « outdated », une trame illisible est « invalid ». La recherche
+    # binaire de trame suppose aussi une timeline triée : un cache incohérent
+    # doit être réanalysé plutôt que servir une mauvaise image.
     try:
-        times = [float(frame["t"]) for frame in frames]
+        times = []
+        for frame in frames:
+            if not isinstance(frame, dict) or "speed_valid" not in frame:
+                return "outdated"
+            times.append(float(frame["t"]))
     except (KeyError, TypeError, ValueError):
         return "invalid"
     if any(before > after for before, after in zip(times, times[1:])):
