@@ -348,16 +348,38 @@ def _dash_sample(gray: np.ndarray) -> float:
     return float(np.mean(values)) if values else 0.0
 
 
-def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarray]:
-    """Estimate speed from the dash period over sliding 8 s windows.
+# Estimation de vitesse. La période du motif de bandes vaut 1,0 s à
+# ~47 km/h : chercher les décalages jusqu'à 0,30 s seulement faisait choisir
+# l'harmonique à 0,5 s et doublait la vitesse. La période fondamentale fait
+# 30 images ; on doit donc chercher jusqu'à 1,5 s.
+SPEED_WINDOW_S = 3.0
+SPEED_STEP_S = 1.0
+SPEED_MIN_PERIOD_S = 0.30
+SPEED_MAX_PERIOD_S = 1.5
+# Un pic d'autocorrélation faible signifie que la ligne de bandes a quitté la
+# zone échantillonnée (zone hachurée, virage) : mieux vaut garder la dernière
+# vitesse valide que publier du bruit.
+SPEED_MIN_SCORE = 0.40
+SPEED_MAX_ACCEL_MPS2 = 4.0
+SPEED_MAX_DECEL_MPS2 = 8.0
 
-    Only periods >= 0.30 s are considered, which rejects the camera-vibration
-    harmonic and keeps the 3 m + 10 m motorway pattern.
+
+def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate speed from the dash period over sliding 3 s windows.
+
+    The search covers periods up to 1.5 s so the fundamental (about 1.0 s in
+    the demo clip) wins over its 0.5 s harmonic, which would double the speed.
+    A window is kept only when its autocorrelation peak is strong enough: when
+    the lane marking leaves the sampled line, the estimate is held instead of
+    reporting noise.
     """
-    win = int(fps * 8)
+    win = max(1, int(fps * SPEED_WINDOW_S))
+    step = max(1, int(fps * SPEED_STEP_S))
     times: list[float] = []
     speeds: list[float] = []
-    for start in range(0, max(1, len(signal) - win + 1), max(1, int(fps))):
+    previous: float | None = None
+
+    for start in range(0, max(1, len(signal) - win + 1), step):
         segment = signal[start:start + win].astype(np.float32).copy()
         if len(segment) < win:
             continue
@@ -366,32 +388,41 @@ def _speed_series(signal: np.ndarray, fps: float) -> tuple[np.ndarray, np.ndarra
         segment[-8:] = 0
         autocorr = np.correlate(segment, segment, mode="full")[len(segment) - 1:]
         autocorr /= autocorr[0] + 1e-9
-        low, high = int(fps * 0.30), min(int(fps * 1.0), len(autocorr) - 1)
+        low = int(fps * SPEED_MIN_PERIOD_S)
+        high = min(int(fps * SPEED_MAX_PERIOD_S), len(autocorr) - 1)
         peaks = [
             (lag, float(autocorr[lag]))
             for lag in range(low, high)
             if autocorr[lag] > autocorr[lag - 1]
             and autocorr[lag] > autocorr[lag + 1]
         ]
-        if not peaks:
+
+        candidates: list[tuple[float, float]] = []
+        for lag, score in peaks:
+            if score < SPEED_MIN_SCORE:
+                continue
+            speed = DASH_PERIOD_M / (lag / fps) * 3.6
+            if not 20.0 < speed < 180.0:
+                continue
+            if previous is not None:
+                accel = (speed - previous) / 3.6 / SPEED_STEP_S
+                if accel > SPEED_MAX_ACCEL_MPS2 or accel < -SPEED_MAX_DECEL_MPS2:
+                    continue
+            candidates.append((score, speed))
+
+        if not candidates:
+            # Pas de motif net dans cette fenêtre : on garde la dernière
+            # vitesse valide plutôt que d'inventer une variation.
             continue
-        lag, score = max(peaks, key=lambda item: item[1])
-        if score < 0.08:
-            continue
-        speed = DASH_PERIOD_M / (lag / fps) * 3.6
-        if 20.0 < speed < 180.0:
-            times.append((start + win / 2) / fps)
-            speeds.append(speed)
+
+        speed = max(candidates, key=lambda item: item[0])[1]
+        times.append((start + win / 2) / fps)
+        speeds.append(round(speed, 1))
+        previous = speed
 
     if not speeds:
         return np.array([0.0]), np.array([90.0])
-
-    # Median smoothing over neighbouring windows.
-    smoothed = []
-    for index in range(len(speeds)):
-        window = speeds[max(0, index - 2):index + 3]
-        smoothed.append(float(np.median(window)))
-    return np.array(times), np.array(smoothed)
+    return np.array(times), np.array(speeds)
 
 
 def _distance_m(detection: dict[str, Any]) -> float | None:

@@ -40,3 +40,20 @@ def test_ensure_model_rejects_bad_checksum(tmp_path: Path, monkeypatch) -> None:
 
     assert not (tmp_path / "yolov8n.onnx").exists()
     assert not (tmp_path / "yolov8n.onnx.tmp").exists()
+
+
+def test_speed_series_uses_the_fundamental_period() -> None:
+    """Une bande toutes les 1,0 s doit donner ~47 km/h, pas le double."""
+    import numpy as np
+
+    fps = 30.0
+    signal = np.zeros(300, dtype=np.float32)
+    signal[::30] = 255.0  # motif de 13 m toutes les 30 images
+
+    _, speeds = analyzer._speed_series(signal, fps)
+
+    assert len(speeds) > 0
+    assert all(40.0 < float(speed) < 55.0 for speed in speeds)
+
+
+
